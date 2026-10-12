@@ -1,6 +1,6 @@
 # miles-archive — Roadmap
 
-*Last updated: 2026-05-07*
+*Last updated: 2026-10-12*
 
 → Project overview and self-hosting: [README.md](README.md)
 → Implementation context for development: [CLAUDE.md](CLAUDE.md)
@@ -19,6 +19,7 @@ This file tracks feature status and planned work. Update it when features ship, 
 
 ## Backlog
 
+- [ ] **Explicit non-daily session modes** — add dedicated weekly/monthly flows only if needed; each mode must have its own prompt, schema, and canonical route instead of inferring a destination from generated text.
 - [ ] **Clinical summaries** — paths for `summaries/psychiatrist/` and `summaries/rheumatologist/` exist but unused. Could be activated with a dedicated session type or explicit trigger phrase.
 - [ ] **Dashboard: people-notes integration** — surface relationship narratives in the Inner Circle section alongside velocity data.
 - [ ] **Dashboard: review-log integration** — show last review date and key next steps on dashboard.
@@ -27,6 +28,8 @@ This file tracks feature status and planned work. Update it when features ship, 
 
 ## Completed
 
+- [x] **Verbatim journal source preservation** — schema-v3 entries put a compact AI summary first and append exact textarea submissions in an app-owned `## Verbatim` section; same-day continuations preserve prior source text and append only new submissions *(Oct 12, 2026)*
+- [x] **File routing and write-safety pass** — canonical `FILES` registry; explicit daily routing; original-SHA conflict protection; typed GitHub fetch failures; SHA-based dashboard cache invalidation; versioned daily output; dynamic quarter markers; current review-heading parsing *(Oct 12, 2026)*
 - [x] **Daily journal entry capture** — Claude conversation → `<<<ENTRY_START>>>` markers → save to `journal/daily/YYYY/YYYY-MM-DD.md`
 - [x] **Health score tracking** — 10 graymatter metrics + 3 booleans in YAML frontmatter
 - [x] **Same-day continuation** — Claude produces merged file; save overwrites existing entry wholesale
@@ -58,4 +61,4 @@ This file tracks feature status and planned work. Update it when features ship, 
 - [x] **Session memory compression** — drop zone / pinned message architecture; `_midSessionSummary` built incrementally and injected into every subsequent API call; `_compressing` guard prevents concurrent jobs *(Apr 2026)*
 - [x] **Save bar UX refactor** — Later/Discard split (Later retains pending state, Discard clears); pending badge on nav shows count of retained note updates; notes-bar removed *(Apr 2026)*
 - [x] **Lessons file** — `notes/lessons.md` write path via markers (`<<<LESSONS_START>>>` / `<<<LESSONS_END>>>`); `lessonsContext` injection + `lessonsUpdate` output (suppressed in brief and review mode); save bar after insights in daily cascade; strict qualification criteria + anti-duplication preflight; manual editing also supported *(Apr 17, 2026)*
-- [x] **Bug fixes: context hygiene + token efficiency** — push `disp` (stripped) not raw `reply` to `S.messages` so markers don't enter compression; `_clearAndStart` now resets `_midSessionSummary`, `_summaryCoversThrough`, `_compressing`; session openers dropped from system prompt cache after first exchange; `_reviewFired` reset on each new entry bar so same-day continuation entries each get a patterns review; extract functions unified via `extractBetween` helper (dynamic offsets, no hardcoded lengths); `detectType` narrowed to `^# Psychiatrist/Rheumatologist` heading match to prevent narrative misfiling *(May 7, 2026)*
+- [x] **Bug fixes: context hygiene + token efficiency** — push `disp` (stripped) not raw `reply` to `S.messages` so markers don't enter compression; `_clearAndStart` now resets `_midSessionSummary`, `_summaryCoversThrough`, `_compressing`; session openers dropped from system prompt cache after first exchange; `_reviewFired` reset on each new entry bar so same-day continuation entries each get a patterns review; extract functions unified via `extractBetween` helper (dynamic offsets, no hardcoded lengths); legacy `detectType` narrowed before its later removal in the routing safety pass *(May 7, 2026)*

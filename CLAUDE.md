@@ -1,6 +1,6 @@
 # miles-archive — Claude Code Reference
 
-*Last updated: 2026-04-17*
+*Last updated: 2026-10-12*
 
 → Project overview and self-hosting: [README.md](README.md)
 → Feature status and planned work: [ROADMAP.md](ROADMAP.md)
@@ -48,6 +48,12 @@ No hardcoded keys. Stored in `localStorage`:
 **Base64:** Use `TextEncoder`/`TextDecoder`, not `escape()`/`unescape()`.
 
 **Session metadata** (`sessionDate`, `sessionDow`, `sessionDay`) computed once at start via `_initSessionMeta()`. Resolves to previous day if Manila hour < 3am. Do not recompute mid-session.
+
+**Canonical file routing:** `FILES` at the top of `miles-archive.js` is the only machine-routing registry. Save destinations come from session mode, never from generated prose. Daily `<<<ENTRY_START>>>` output always routes to `journal/daily/YYYY/YYYY-MM-DD.md`; other entry types require a dedicated session mode before they can be enabled.
+
+**Optimistic concurrency:** session context reads retain each file's GitHub SHA in `S._fileVersions`. Every replacement save must use that original SHA through `saveTrackedFile()` so an edit made elsewhere during the session produces a conflict instead of being overwritten. Append/merge saves may refetch immediately before merging, but must pass that fetched SHA explicitly.
+
+**Journal schema:** new daily entries use `schema_version: 3` and `kind: daily`. The model writes a compact `## Summary` plus structured health/reflection sections. The app—not the model—appends `## Verbatim` from exact textarea submissions stored in `S.verbatimInputs`. Same-day saves preserve the existing verbatim body and append only inputs after `S._verbatimCommittedCount`. Parsers remain tolerant of legacy entries, v1 structured entries, and v2 narrative entries.
 
 **Entry markers:** Claude wraps completed entries in `<<<ENTRY_START>>>` / `<<<ENTRY_END>>>`. `extractEntry()` depends on these exact strings.
 
@@ -112,6 +118,10 @@ Each bar queued via `S._queued*`. After entry/review saves, `triggerPostEntryRev
 - Read all four app files before changing any of them
 - Match existing code style exactly
 - Wrap all localStorage in try/catch
+- Add new data paths to `FILES`; do not add path literals to feature code
+- Never infer a save path from AI-generated content
+- Never let model output populate or replace `## Verbatim`; source text must come from `S.verbatimInputs`
+- Never call `githubPut()` without the SHA of the content version used to build the update (`null` is allowed only for a confirmed missing file)
 - Use `friendlyError()` for all user-facing errors
 - Use `addSys()` for system messages
 - Do less when in doubt — this is a daily health tool, stability over features

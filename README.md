@@ -42,6 +42,13 @@ All credentials stay in `localStorage` on your device — nothing is sent to any
 
 > Anthropic auto-revokes API keys found in chat or public repos — never paste your key into the chat UI.
 
+## Data Safety
+
+- All app-managed paths are declared in one canonical `FILES` registry.
+- Daily output is routed explicitly to `journal/daily/YYYY/YYYY-MM-DD.md`; generated prose cannot select another destination.
+- GitHub file SHAs are retained from the original read and used for replacement saves. If a file changes elsewhere during a session, the save is rejected instead of overwriting the newer version.
+- New journal entries use schema version 3: a compact AI-generated summary appears first, while the app appends every submitted user message verbatim at the bottom. The model cannot write or replace that source section. Legacy Markdown remains readable and does not need to be rewritten.
+
 ---
 
 ## Reference

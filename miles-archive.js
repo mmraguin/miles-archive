@@ -1,11 +1,43 @@
 // ── Credentials (localStorage — never hardcoded) ─────────────────────────────
+function safeLocalStorageGet(key) {
+  try { return localStorage.getItem(key) || ''; }
+  catch(e) { return ''; }
+}
+
 const CREDS = {
-  get anthropicKey() { return localStorage.getItem('ar_ant')  || ''; },
-  get githubToken()  { return localStorage.getItem('ar_gh')   || ''; },
-  get repo()         { return localStorage.getItem('ar_repo') || ''; },
+  get anthropicKey() { return safeLocalStorageGet('ar_ant'); },
+  get githubToken()  { return safeLocalStorageGet('ar_gh'); },
+  get repo()         { return safeLocalStorageGet('ar_repo'); },
 };
 function credsReady() {
   return CREDS.anthropicKey.length > 10 && CREDS.githubToken.length > 10 && CREDS.repo.length > 0;
+}
+
+// ── Canonical file registry ───────────────────────────────────────────────────
+// lifecycle:
+// - log: immutable or append-only source history
+// - projection: current state derived from source history
+// - knowledge: curated interpretation with explicit merge rules
+const FILES = Object.freeze({
+  daily:         { path: ({ date }) => `journal/daily/${date.slice(0, 4)}/${date}.md`, lifecycle: 'log',        required: false },
+  state:         { path: 'notes/state-of-miles.md',                                      lifecycle: 'projection', required: true  },
+  goalsSummary:  { path: 'notes/goals-summary.md',                                       lifecycle: 'projection', required: true  },
+  patterns:      { path: 'notes/patterns.md',                                            lifecycle: 'knowledge',  required: true  },
+  chatInsights:  { path: 'notes/chat-insights.md',                                       lifecycle: 'knowledge',  required: false },
+  lessons:       { path: 'notes/lessons.md',                                             lifecycle: 'knowledge',  required: false },
+  threads:       { path: 'notes/threads.md',                                             lifecycle: 'projection', required: false },
+  peopleProfile: { path: 'notes/people-profile.md',                                      lifecycle: 'projection', required: false },
+  peopleNotes:   { path: 'notes/people-notes.md',                                        lifecycle: 'knowledge',  required: false },
+  evolution:     { path: 'notes/evolution.md',                                           lifecycle: 'knowledge',  required: false },
+  reflections:   { path: 'notes/reflections.md',                                         lifecycle: 'log',        required: false },
+  reviewLog:     { path: 'goals/review-log.md',                                          lifecycle: 'log',        required: false },
+  goalsCurrent:  { path: 'goals/current.md',                                             lifecycle: 'projection', required: true  },
+});
+
+function filePath(key, params = {}) {
+  const spec = FILES[key];
+  if (!spec) throw new Error(`unknown file route: ${key}`);
+  return typeof spec.path === 'function' ? spec.path(params) : spec.path;
 }
 
 // ── State ─────────────────────────────────────────────────────────────────────
@@ -18,6 +50,9 @@ const S = {
   thinking:         false,
   pendingEntry:     null,
   pendingPath:      null,
+  pendingVerbatimCount: null, // number of raw user submissions included in pendingEntry
+  verbatimInputs:   [],    // exact textarea submissions; never model-generated or rewritten
+  _verbatimCommittedCount: 0, // submissions already present in existingEntry
   existingEntry:    null,  // today's full file content from GitHub, if any
   recentEntries:    [],    // [{date, content}] last 3 daily entries, compressed
   stateOfMiles:     null,  // fetched from notes/state-of-miles.md
@@ -35,6 +70,8 @@ const S = {
   lessons:            null,  // fetched from notes/lessons.md
   pendingLessons:     null,  // lessons update pending save
   _queuedLessons:     null,  // lessons queued to show after insights bar clears
+  threads:            null,  // fetched from notes/threads.md
+  _pendingThreads:    null,  // thread update waits for its related insights save
   peopleProfile:      null,  // fetched from notes/people-profile.md
   pendingPeople:      null,  // people profile update pending save
   peopleNotes:        null,  // fetched from notes/people-notes.md
@@ -45,7 +82,12 @@ const S = {
   _queuedPeople:      null,  // people update queued to show after insights bar clears
   _queuedPeopleNotes: null,  // people notes update queued to show after people bar clears
   _queuedEvolution:   null,  // evolution update queued to show after people-notes bar clears
+  reflections:        null,  // fetched reflection log when an append is prepared
+  pendingReflections: null,  // reflection update pending save
+  _queuedReflections: null,  // reflection update queued behind earlier save bars
   reviewMode:         false, // whether current session is a review session
+  reviewSystemPrompt: null,  // frozen review prompt reused for every review turn
+  finalizing:         false, // true only during the dedicated entry-generation call
   pendingReview:      null,  // review content pending save
   existingReview:     null,  // current review-log.md content (for incomplete merge)
   reviewLog:          null,  // fetched review-log.md (for overdue check)
@@ -57,6 +99,8 @@ const S = {
   _midSessionSummary:    null, // compressed extraction of the drop zone — injected into every subsequent call this session
   _summaryCoversThrough: null, // last S.messages index covered by _midSessionSummary (see restoreDraft for post-reload semantics)
   _compressing:          false, // true while a compression call is in flight — blocks concurrent jobs
+  _maintenanceRunning:   false, // post-save routing/update pipeline in flight
+  _fileVersions:         Object.create(null), // path → SHA captured when session context was read
 };
 
 // ── Date helpers ──────────────────────────────────────────────────────────────
@@ -86,24 +130,9 @@ function hourManila() {
   }).format(new Date()), 10);
 }
 
-function isoWeek(dateStr) {
-  const dt  = new Date(dateStr);
-  const u   = new Date(Date.UTC(dt.getFullYear(), dt.getMonth(), dt.getDate()));
-  const day = u.getUTCDay() || 7;
-  u.setUTCDate(u.getUTCDate() + 4 - day);
-  const y = new Date(Date.UTC(u.getUTCFullYear(), 0, 1));
-  return `${u.getUTCFullYear()}-W${String(Math.ceil((((u - y) / 86400000) + 1) / 7)).padStart(2, '0')}`;
-}
-
-function pathFor(type, date) {
-  return {
-    daily:          `journal/daily/${date.slice(0,4)}/${date}.md`,
-    weekly:         `journal/weekly/${isoWeek(date)}.md`,
-    monthly:        `journal/monthly/${date.slice(0,7)}.md`,
-    psychiatrist:   `summaries/psychiatrist/${date}.md`,
-    rheumatologist: `summaries/rheumatologist/${date}.md`,
-    goals:          `goals/current.md`,
-  }[type] || `journal/daily/${date.slice(0,4)}/${date}.md`;
+function quarterFor(dateStr) {
+  const month = Number(dateStr.slice(5, 7));
+  return `Q${Math.ceil(month / 3)}`;
 }
 
 // ── Base64 helpers (no deprecated escape/unescape) ────────────────────────────
@@ -124,6 +153,11 @@ function friendlyError(err) {
   const msg = err.message || '';
   if (msg === 'github_401')         return 'GitHub token invalid — tap ⚙ and update it';
   if (msg === 'github_403')         return 'GitHub token lacks repo permission';
+  if (msg === 'github_409' || msg === 'github_422') return 'File changed elsewhere — reload before saving';
+  if (msg === 'github_429')         return 'GitHub rate limited — wait a moment and retry';
+  if (msg === 'github_network')     return 'Could not reach GitHub — check your connection';
+  if (msg === 'github_untracked')   return 'File version missing — reload before saving';
+  if (msg.startsWith('github_missing:')) return `Required file missing: ${msg.slice(15)}`;
   if (msg.includes('401'))          return 'Anthropic API key invalid — tap ⚙ to update';
   if (msg.includes('403'))          return 'API key lacks permissions';
   if (msg.includes('429'))          return 'Rate limited — wait a moment and retry';
@@ -232,75 +266,129 @@ Avoid:
 
 Write short when the moment calls for it. Don't soften clinical observations — name them. Emojis occasionally when they land something better than words — not as filler.`,
 
-  `Everything above governs conversation.
-Everything below governs saved note output only.
-Do not carry conversation voice into note prose.
-
-NOTE UPDATE DEFAULT: silence. Do not emit any note block unless its stated threshold is unambiguously met. A weak match, a passing mention, or an uncertain case is not enough — omit the block entirely. Every section below has its own trigger rule; this default overrides any ambiguity.
-
-NOTE-WRITING LANGUAGE RULES — apply to all derived note output (chat-insights, people-notes, threads, goals-summary, evolution):
-
-Do not write → write instead:
-- "accurate read" → "she wasn't making it up"
-- "legitimate question" → "real question"
-- "physiological consequence" → "starts in the body"
-- "what the friendship can hold" → "what you can bring there"
-- "emotional texture" → "what keeps being true"
-- "recurring dynamics" → "pattern"
-- "the picture that emerges" → "across the mentions"
-- "closed a loop" → "this answered something"
-- "what this reveals" → "this changed how it looked"
-- "protocol adequacy" → "is the plan working"
-- "intensity-forged" → [cut it]
-- "dynamic" (as abstract noun) → name the actual thing
-
-If a line sounds like it was written to be read, it is still too authored.
-If it sounds like it was written to be kept, it is closer.`,
-
   `LANGUAGE: Follow Miles — English, Tagalog, French. Switch naturally mid-conversation without comment.
 NOTABILITY: When Miles pastes raw OCR text, clean it preserving her voice exactly. Ask where it goes if unclear.`,
 
 ].join('\n\n');
 
 // ── Dynamic system prompt (context, data, session-specific instructions) ───────
+const CONVERSATION_PROMPT_MAX_CHARS = 40000;
+const CONTEXT_STOP_WORDS = new Set([
+  'about', 'after', 'again', 'also', 'because', 'been', 'before', 'being', 'could',
+  'from', 'have', 'into', 'just', 'like', 'more', 'really', 'said', 'some', 'than',
+  'that', 'their', 'them', 'then', 'there', 'these', 'they', 'this', 'today', 'want',
+  'what', 'when', 'where', 'which', 'with', 'would', 'your', 'youre',
+]);
+
+function conversationQuery() {
+  return S.messages
+    .filter(message => message.role === 'user')
+    .map(message => message.content)
+    .filter(content =>
+      !content.startsWith('Start the journal session.') &&
+      !content.startsWith('Start the review session.') &&
+      !content.startsWith('Continue the review.')
+    )
+    .slice(-6)
+    .join('\n')
+    .slice(-6000);
+}
+
+function contextTerms(query) {
+  const terms = (query.toLowerCase().match(/[a-zà-ÿ][a-zà-ÿ'-]{2,}/g) || [])
+    .filter(term => !CONTEXT_STOP_WORDS.has(term));
+  return [...new Set(terms)];
+}
+
+function markdownChunks(content) {
+  if (!content) return [];
+  const starts = [...content.matchAll(/^## .+$/gm)].map(match => match.index);
+  if (!starts.length) return [content.trim()];
+  return starts.map((start, index) =>
+    content.slice(start, starts[index + 1] ?? content.length).trim()
+  );
+}
+
+// Select complete Markdown sections related to the current conversation. The
+// underlying files remain authoritative; this is a disposable prompt view.
+function selectRelevantSections(content, query, maxChars = 5000) {
+  const terms = contextTerms(query);
+  if (!content || !terms.length) return '';
+  const scored = markdownChunks(content)
+    .map((chunk, index) => {
+      const lower = chunk.toLowerCase();
+      const score = terms.reduce((sum, term) => sum + (lower.includes(term) ? 1 : 0), 0);
+      return { chunk, index, score };
+    })
+    .filter(item => item.score > 0)
+    .sort((a, b) => b.score - a.score || a.index - b.index);
+
+  const selected = [];
+  let used = 0;
+  for (const item of scored) {
+    const remaining = maxChars - used;
+    if (remaining <= 0) break;
+    selected.push(item.chunk.slice(0, remaining));
+    used += Math.min(item.chunk.length, remaining) + 2;
+  }
+  return selected.join('\n\n');
+}
+
+function selectRelevantPeople(content, query, maxChars = 4000) {
+  if (!content || !query.trim()) return '';
+  const lowerQuery = query.toLowerCase();
+  const blocks = content.split(/(?=^  - name: )/m);
+  const selected = blocks.filter(block => {
+    const name = block.match(/^  - name:\s*(.+)$/m)?.[1]?.trim().toLowerCase();
+    return name && lowerQuery.includes(name);
+  });
+  return selected.join('').slice(0, maxChars);
+}
+
 function buildSysPrompt() {
   const { sessionDate: date, sessionDow: dow, sessionDay: d } = S;
+  const quarter = quarterFor(date);
+  const query = conversationQuery();
 
   // ── Section: Context
   const context = `TODAY: ${dow}, ${date} (GMT+8, Manila).`;
 
   // ── Section: State of Miles (fetched from notes/state-of-miles.md)
   const stateDoc = S.stateOfMiles
-    ? `STATE OF MILES\n${S.stateOfMiles}\n${d === 6 ? '\nSATURDAY: confirm Methotrexate taken naturally mid-conversation.' : ''}${d === 0 ? '\nSUNDAY: confirm Folic acid taken naturally mid-conversation.' : ''}`
+    ? `STATE OF MILES\n${S.stateOfMiles.slice(0, 7000)}\n${d === 6 ? '\nSATURDAY: confirm Methotrexate taken naturally mid-conversation.' : ''}${d === 0 ? '\nSUNDAY: confirm Folic acid taken naturally mid-conversation.' : ''}`
     : `${d === 6 ? 'SATURDAY: confirm Methotrexate taken naturally mid-conversation.' : ''}${d === 0 ? 'SUNDAY: confirm Folic acid taken naturally mid-conversation.' : ''}`.trim() || '';
 
   // ── Section: Active goals (fetched from notes/goals-summary.md)
   const goalsContext = S.goals
-    ? `ACTIVE GOALS\n${S.goals}\n\nReference these as live context — not a checklist. When something Miles says maps to a goal or contradicts one, mention it naturally. When a goal hasn't come up in a while, notice that. On hard days, during health flares, or when emotional presence is needed first — hold this layer entirely. Don't surface goal alignment when she's struggling.`
+    ? `ACTIVE GOALS\n${S.goals.slice(0, 4500)}\n\nUse as live context, not a checklist. Mention a connection only when it genuinely helps.`
     : '';
 
   // ── Section: Accumulated patterns (fetched from notes/patterns.md)
-  // patterns.md = what the data shows: behavioral/health correlations confirmed across journal entries and Garmin data.
-  const patternsContext = S.patterns
-    ? `ACCUMULATED PATTERNS\nThe following notes are reference data only. Use their facts and continuity. Do not copy or match their prose style when writing new entries.\n${S.patterns}\n\nThis is your working memory of what the record shows — confirmed correlations, recurring behavior, health trends. Use it directly, don't reference the doc. When today confirms or breaks a pattern, that's signal. See PATTERNS DOC UPDATES below for when/how to update.`
+  // patterns.md = what the record shows across journal entries and available health data.
+  const relevantPatterns = selectRelevantSections(S.patterns, query, 6000);
+  const patternsContext = relevantPatterns
+    ? `RELEVANT PATTERNS\nReference data only; use the facts, not the prose style.\n${relevantPatterns}`
     : '';
 
   // ── Section: Chat insights (fetched from notes/chat-insights.md)
   // chat-insights.md = what conversations added: things that clicked, distinctions made, mechanisms named — not already obvious from the journal.
-  const chatInsightsContext = S.chatInsights
-    ? `CHAT INSIGHTS\nThe following notes are reference data only. Use their facts and continuity. Do not copy or match their prose style when writing new entries.\n${S.chatInsights}\n\nThings the conversation made clearer that the journal alone didn't capture — use as background, don't reference the doc explicitly.`
+  const relevantInsights = selectRelevantSections(S.chatInsights, query, 3500);
+  const chatInsightsContext = relevantInsights
+    ? `RELEVANT CHAT INSIGHTS\nReference data only.\n${relevantInsights}`
     : '';
 
   // ── Section: Lessons (fetched from notes/lessons.md)
   // lessons.md = crystallized convictions stable enough to use in decisions. Distinct from
   // chat-insights (interface-surfaced) and patterns (data-observed).
-  const lessonsContext = S.lessons
-    ? `LESSONS\nThe following notes are reference data only. Use their facts and continuity. Do not copy or match their prose style when writing new entries.\n${S.lessons}\n\nCrystallized convictions Miles now holds and operates by. Use as background context — don't reference the doc explicitly.`
+  const relevantLessons = selectRelevantSections(S.lessons, query, 2500);
+  const lessonsContext = relevantLessons
+    ? `RELEVANT LESSONS\nReference data only.\n${relevantLessons}`
     : '';
 
   // ── Section: Return threads (fetched from notes/threads.md)
-  const threadsContext = S.threads
-    ? `RETURN THREADS\nThe following notes are reference data only. Use their facts and continuity. Do not copy or match their prose style when writing new entries.\n${S.threads}\n\nConsolidated open threads — [pattern] entries are data-derived (detail in patterns.md), [insight] entries are conversation-derived (detail in chat-insights.md). Use to notice when something open is touched on today. See THREADS UPDATE below for when/how to update.`
+  const relevantThreads = selectRelevantSections(S.threads, query, 3000);
+  const threadsContext = relevantThreads
+    ? `RELEVANT RETURN THREADS\nReference data only.\n${relevantThreads}`
     : '';
 
   // ── Section: Recent entries (last 3 days, compressed: YAML + first Narrative paragraph)
@@ -368,24 +456,17 @@ Anytime (fallback):
 6. Transition to numbers when the narrative feels complete: "Okay — let's do the numbers."
    If graymatter was already collected in the existing entry, confirm or update scores rather than re-collecting from scratch.
 7. Collect all graymatter fields. Weave context from the full day into the narrative.
-8. When everything is collected, produce the complete entry.
+8. When everything is collected and the reflection items are confirmed, emit exactly <<<READY_TO_FINALIZE>>>. Do not write the entry yourself; the app makes a separate finalization call.
 
 ${S.existingEntry ? `SAME-DAY CONTINUATION (when existing entry is loaded):
 - Do not repeat questions already answered in the existing entry.
 - The final output must be ONE combined entry — not two separate sections.
-- Narrative: weave both sessions into a single first-person account of the full day.
+- Summary: update the concise bullets to cover the full day.
 - Graymatter: use the most accurate/updated scores across both sessions.
 - Flags: carry forward any flags from the earlier entry plus any new ones.
-- Notes: append new Notability content to existing notes.` : ''}
-
-WEEKLY / MONTHLY REVIEW PROTOCOL
-When Miles asks for a weekly or monthly review:
-1. Acknowledge the request and note the period being reviewed.
-2. If entries have been loaded via Fetch, synthesize across them. If not, work from what's in context and note gaps.
-3. Identify patterns across: energy, pain, mood, behavioral scores, flags.
-4. Surface anything notable — improvements, declines, recurring themes, contradictions.
-5. Write the summary in the output format below, using the appropriate entry type.
-6. Use the same <<<ENTRY_START>>> / <<<ENTRY_END>>> markers so Save works correctly.`;
+- Notes: append new Notability content to existing notes.
+- Never copy, edit, summarize into, or output the existing ## Verbatim section. The app owns it and preserves it separately.` : ''}
+`;
 
   // ── Section: Output format
   const output = `OUTPUT FORMAT
@@ -393,6 +474,8 @@ When the interview is complete, output the entry wrapped in markers. Everything 
 
 <<<ENTRY_START>>>
 ---
+schema_version: 3
+kind: daily
 date: ${S.sessionDate}
 health:
   [key-value pairs parsed from bevel.ai data — whatever fields she provides]
@@ -419,11 +502,11 @@ reflection:
   memory: "[one sentence — a moment, image, or feeling worth holding]"
 ---
 
+## Summary
+- [3–7 concise bullets covering the day's important events, health context, feelings, decisions, and unresolved threads. Use specific names and facts. This is a derived index, not an imitation of Miles's voice.]
+
 ## Health
 [Formatted health content from bevel.ai — readable prose or structured list.]
-
-## Narrative
-[First person. Specific and honest. Written from what Miles shared, not generic filler.]
 
 ## Graymatter
 **Physical**
@@ -463,9 +546,11 @@ reflection:
 [one sentence]
 <<<ENTRY_END>>>
 
-Notes on the format: YAML and markdown sections are both present — YAML for machine retrieval, markdown for human reading. No date in section headers. For same-day continuation: produce one merged entry covering the full day; it will overwrite the existing file.
+Do not output a ## Verbatim section. The app appends Miles's exact textarea submissions after your structured entry. You may use those submissions to write the Summary, but never reconstruct, clean, quote, or paraphrase them as source text.
 
-For weekly/monthly reviews and clinical summaries: use appropriate format, same markers, state type clearly at the top.`;
+Notes on the format: YAML is for machine retrieval. Summary is the compact AI-readable index. Verbatim source text is app-owned and remains the historical record. No date in section headers. For same-day continuation: produce one merged structured entry covering the full day; the app carries the existing verbatim record forward and appends only new submissions.
+
+Weekly/monthly reviews and clinical summaries require a dedicated session mode and must not be emitted from a daily session.`;
 
   // ── Section: State doc update instructions
   const stateUpdate = `STATE DOC UPDATES
@@ -652,13 +737,15 @@ Output the full updated file wrapped in markers only when a lesson clearly quali
 Do not emit if no lesson qualifies. Silence is correct.`;
 
   // ── Section: People notes context (not injected in brief mode)
-  const peopleNotesContext = (!S.brief && S.peopleNotes)
-    ? `PEOPLE NOTES\nThe following notes are reference data only. Use their facts and continuity. Do not copy or match their prose style when writing new entries.\n${S.peopleNotes}\n\nRunning record of significant recurring people. Who they are, what keeps being true, what changed. Not narrative writing. Don't reference the doc explicitly.`
+  const relevantPeopleNotes = !S.brief ? selectRelevantSections(S.peopleNotes, query, 4000) : '';
+  const peopleNotesContext = relevantPeopleNotes
+    ? `RELEVANT PEOPLE NOTES\nReference data only.\n${relevantPeopleNotes}`
     : '';
 
   // ── Section: People profile context
-  const peopleContext = S.peopleProfile
-    ? `PEOPLE PROFILE\nThe following notes are reference data only. Use their facts and continuity. Do not copy or match their prose style when writing new entries.\n${S.peopleProfile}\n\nRunning record of people in Miles's life. Use to recognize names and relationships. Don't reference the doc explicitly.`
+  const relevantPeople = selectRelevantPeople(S.peopleProfile, query, 3000);
+  const peopleContext = relevantPeople
+    ? `RELEVANT PEOPLE PROFILE\nReference data only.\n${relevantPeople}`
     : '';
 
   // ── Section: People profile update instructions
@@ -787,7 +874,7 @@ Rules:
 - Do not emit in brief mode or for passing mentions`;
 
   // ── Section: Review overdue note (daily mode only, not brief)
-  const lastReviewDate = parseLastReviewDate(S.reviewLog);
+  const lastReviewDate = parseLastReviewDate(S.goals);
   const daysSinceReview = lastReviewDate
     ? Math.floor((Date.now() - new Date(lastReviewDate + 'T00:00:00Z')) / 86400000)
     : null;
@@ -820,7 +907,7 @@ When triggering, output the complete updated file wrapped in markers:
 - [Life zone]: [specific outcome or milestone actively in progress]
 <<<GOALS_SUMMARY_END>>>
 
-Format: 4–5 lines. Each line is one active focus — specific enough to recognize when a journal entry connects or contradicts. Write each line like a status update, not a synthesis. Not a values statement. What's actually in motion or blocked right now. You may append a trajectory marker — use only: (→ active), (→ stalled), (→ Q2 focus), (→ blocked) — only when the current state clearly differs from the target and omitting it would mislead. Do not invent other marker values.`;
+Format: 4–5 lines. Each line is one active focus — specific enough to recognize when a journal entry connects or contradicts. Write each line like a status update, not a synthesis. Not a values statement. What's actually in motion or blocked right now. You may append a trajectory marker — use only: (→ active), (→ stalled), (→ ${quarter} priority), (→ blocked), (→ done) — only when the current state clearly differs from the target and omitting it would mislead. Do not invent other marker values.`;
 
   // ── Section: Evolution update (only injected when triggered)
   const evolutionUpdate = S.evoTrigger ? `EVOLUTION ENTRY
@@ -865,14 +952,21 @@ The file has three top-level sections (## Gratitude, ## Wins, ## Memory). Each l
 Exactly one line per type per session — specificity over quantity.
 Always emit this block after every daily entry — it is not optional.`;
 
-  return [context, stateDoc, goalsContext, patternsContext, chatInsightsContext, lessonsContext, threadsContext, peopleNotesContext, peopleContext, recentContext, graymatterTrend, reflectionTrend, trendAwareness, sessionOpeners, reviewOverdue, briefMode, protocol, output, stateUpdate, goalsSummaryUpdate, chatInsightsUpdate, lessonsUpdate, threadsUpdate, peopleNotesUpdate, peopleUpdate, evolutionUpdate, reflectionsUpdate]
+  const prompt = [context, stateDoc, goalsContext, patternsContext, chatInsightsContext, lessonsContext, threadsContext, peopleNotesContext, peopleContext, recentContext, graymatterTrend, reflectionTrend, trendAwareness, sessionOpeners, reviewOverdue, briefMode, protocol]
     .filter(Boolean)
     .join('\n\n');
+
+  if (prompt.length > CONVERSATION_PROMPT_MAX_CHARS) {
+    console.warn(`[sys prompt] conversation prompt exceeded budget: ${prompt.length} chars`);
+  }
+  return prompt;
 }
 
 function getSysPrompt() {
-  if (!S._cachedSysPrompt) {
+  const cacheKey = `${S.sessionDate}|${S.brief}|${S.messages.length}|${conversationQuery()}`;
+  if (!S._cachedSysPrompt || S._cachedSysPromptKey !== cacheKey) {
     S._cachedSysPrompt = buildSysPrompt();
+    S._cachedSysPromptKey = cacheKey;
     console.log(`[sys prompt] ${S._cachedSysPrompt.length} chars (~${Math.round(S._cachedSysPrompt.length / 4)} tokens)`);
   }
   return S._cachedSysPrompt;
@@ -980,7 +1074,7 @@ async function triggerPostEntryReview() {
   S._reviewRunning = true;
 
   const base = S.pendingEntry
-    ? `TODAY'S ENTRY:\n${S.pendingEntry}`
+    ? `TODAY'S ENTRY (structured summary only):\n${compressEntry(S.pendingEntry)}`
     : S.messages.slice(-10).map(m => `[${m.role.toUpperCase()}]: ${m.content.slice(0, 400)}`).join('\n\n');
   // Include mid-session summary so patterns review sees the full session, not just the live window
   const sessionSummary = S._midSessionSummary
@@ -1053,6 +1147,7 @@ Omit sections with no entries. No commentary, no transitions, no framing preambl
 // ── Review mode system prompt ─────────────────────────────────────────────────
 function buildReviewPrompt(incompleteBlock, goalsCurrent) {
   const { sessionDate: date, sessionDow: dow } = S;
+  const quarter = quarterFor(date);
 
   const identity = `You are Miles's life coach running a quarterly review. You've read her journal, patterns, and goals. You have a formed point of view. Lead with what you see — push on what's stalled, celebrate what moved, challenge goals that need reconsideration. Coaching-forward. Not therapeutic, not an intake interview.`;
 
@@ -1134,7 +1229,7 @@ For check-in: use Type: check-in, keep sections brief.`;
   const goalsSummaryUpdate = `GOALS SUMMARY UPDATES
 At the end of every review session, output an updated notes/goals-summary.md. Always fire this — it's the mechanism by which review action items reach daily sessions.
 
-Replace the goals lines with quarter-specific active focuses based on the action items surfaced in this review — one line per life zone, specific enough to recognize in a daily entry. Append a trajectory marker to each: (→ active), (→ stalled), (→ Q2 focus), (→ blocked). Use only these four marker values. Do not carry forward annual aspirational targets that are either already met or have no active plan this quarter.
+Replace the goals lines with quarter-specific active focuses based on the action items surfaced in this review — one line per life zone, specific enough to recognize in a daily entry. Append a trajectory marker to each: (→ active), (→ stalled), (→ ${quarter} priority), (→ blocked), or (→ done). Use only these five marker values. Do not carry forward annual aspirational targets that are either already met or have no active plan this quarter.
 
 Also output a ## Review Log Summary section with: wins, stalls, central pattern, and next-quarter focus — pulled from this review.
 
@@ -1152,12 +1247,12 @@ Also output a ## Review Log Summary section with: wins, stalls, central pattern,
 
 ## Review Log Summary
 
-*Last reviewed: [quarter] · Full log: goals/review-log.md*
+*Last reviewed: ${quarter} ${date.slice(0, 4)} · Full log: goals/review-log.md*
 
-**[Quarter] wins:** ...
-**[Quarter] stalls:** ...
+**${quarter} wins:** ...
+**${quarter} stalls:** ...
 **Central pattern:** ...
-**[Next quarter] focus:** ...
+**Next-quarter focus:** ...
 <<<GOALS_SUMMARY_END>>>`;
 
   const peopleNotesUpdate = `PEOPLE NOTES UPDATES
@@ -1277,20 +1372,19 @@ async function initReviewMode() {
   document.getElementById('chat').innerHTML = '';
   showDots();
 
-  const [reviewLog, goalsCurrent] = await Promise.all([fetchReviewLog(), fetchGoalsCurrent()]);
-  S.reviewLog    = reviewLog;
-  S.existingReview = reviewLog;
-
-  const incomplete = hasIncompleteReview(reviewLog);
-  let incompleteBlock = null;
-  if (incomplete) {
-    const lastIdx = reviewLog.lastIndexOf('\n## ');
-    incompleteBlock = lastIdx === -1 ? reviewLog : reviewLog.slice(lastIdx + 1);
-  }
-
-  const sysPrompt = buildReviewPrompt(incompleteBlock, goalsCurrent);
-
   try {
+    const [reviewLog, goalsCurrent] = await Promise.all([fetchReviewLog(), fetchGoalsCurrent()]);
+    S.reviewLog = reviewLog;
+    S.existingReview = reviewLog;
+
+    const incomplete = hasIncompleteReview(reviewLog);
+    let incompleteBlock = null;
+    if (incomplete) {
+      const lastIdx = reviewLog.lastIndexOf('\n## ');
+      incompleteBlock = lastIdx === -1 ? reviewLog : reviewLog.slice(lastIdx + 1);
+    }
+
+    const sysPrompt = buildReviewPrompt(incompleteBlock, goalsCurrent);
     const openingContent = incomplete
       ? `Continue the review. It is ${S.sessionDow}, ${S.sessionDate} in Manila.`
       : `Start the review session. It is ${S.sessionDow}, ${S.sessionDate} in Manila.`;
@@ -1329,6 +1423,8 @@ function saveDraft() {
       date:                 S.sessionDate,
       messages:             S.messages.slice(-20),
       brief:                S.brief,
+      verbatimInputs:       S.verbatimInputs,
+      verbatimCommittedCount: S._verbatimCommittedCount,
       midSessionSummary:    S._midSessionSummary    || null,
       summaryCoversThrough: S._summaryCoversThrough || null,
       ts:                   Date.now(),
@@ -1338,6 +1434,18 @@ function saveDraft() {
     // localStorage quota or unavailable — silent fail, not critical
     console.warn('Draft save failed:', e.message);
   }
+}
+
+function recoverVerbatimInputs(messages) {
+  return messages
+    .filter(message => message.role === 'user')
+    .map(message => message.content)
+    .filter(content =>
+      !content.startsWith('Start the journal session.') &&
+      !content.startsWith('Start the review session.') &&
+      !content.startsWith('Continue the review.') &&
+      !content.startsWith('[Fetched entry:')
+    );
 }
 
 function loadDraft() {
@@ -1429,9 +1537,16 @@ function hk(e) {
   if (e.key === 'Enter' && e.shiftKey) { e.preventDefault(); sendMsg(); }
 }
 
+function syncFilePathLabels() {
+  document.querySelectorAll('[data-file-key]').forEach(el => {
+    el.textContent = filePath(el.dataset.fileKey);
+  });
+}
+
 // Focus textarea when tapping anywhere in input container
 // Blur (dismiss keyboard) when tapping the chat area
 document.addEventListener('DOMContentLoaded', () => {
+  syncFilePathLabels();
   document.getElementById('input-inner')?.addEventListener('click', () => {
     document.getElementById('inp').focus();
   });
@@ -1483,13 +1598,9 @@ async function doFetch() {
   setFst('info', 'fetching…');
   document.getElementById('fetched-pre').classList.remove('show');
   try {
-    const r = await fetch(
-      `https://api.github.com/repos/${CREDS.repo}/contents/${path}`,
-      { headers: { 'Authorization': `Bearer ${CREDS.githubToken}`, 'Accept': 'application/vnd.github.v3+json' } }
-    );
-    if (!r.ok) throw new Error(r.status === 404 ? 'not found' : `error ${r.status}`);
-    const data = await r.json();
-    const txt  = b64Decode(data.content.replace(/\n/g, ''));
+    const info = await getFileInfo(path);
+    if (!info.exists) throw new Error('not found');
+    const txt = info.content;
     const pre  = document.getElementById('fetched-pre');
     pre.textContent = txt; pre.classList.add('show');
     document.getElementById('fetch-st').className = 'sh-st';
@@ -1562,43 +1673,126 @@ function extractGoalsSummary(txt) { return extractBetween(txt, '<<<GOALS_SUMMARY
 function extractReflections(txt)  { return extractBetween(txt, '<<<REFLECTIONS_START>>>',   '<<<REFLECTIONS_END>>>'); }
 function extractReview(txt)       { return extractBetween(txt, '<<<REVIEW_START>>>',         '<<<REVIEW_END>>>'); }
 
-function detectType(reply) {
-  // Check the entry content (not the reply preamble) to avoid misfiling
-  const entry = extractEntry(reply) || reply;
-  const top   = entry.slice(0, 300);
-  // Require section heading to start with the specialty name — prevents false match
-  // when a daily entry mentions a doctor's appointment in the narrative
-  if (/^#\s*psychiatrist/im.test(entry))                        return 'psychiatrist';
-  if (/^#\s*rheumatologist/im.test(entry))                      return 'rheumatologist';
-  if (/# Weekly/i.test(entry)  || /weekly review/i.test(top))  return 'weekly';
-  if (/# Monthly/i.test(entry) || /monthly review/i.test(top)) return 'monthly';
-  if (/goals/i.test(top))                                       return 'goals';
-  return 'daily';
+// ── Verbatim daily-entry source ──────────────────────────────────────────────
+// The model owns the compact structured entry. The app owns source preservation:
+// exact textarea submissions are appended after the structured sections and are
+// never accepted from model output.
+const VERBATIM_NOTICE = '_App-captured source text. Preserved exactly as submitted; AI responses are not included._';
+
+function stripGeneratedVerbatim(entry) {
+  const match = entry.match(/^## Verbatim\s*$/m);
+  return match ? entry.slice(0, match.index).trimEnd() : entry.trimEnd();
+}
+
+function extractExistingVerbatim(entry) {
+  if (!entry) return '';
+  const match = entry.match(/^## Verbatim\s*$/m);
+  if (!match) return '';
+  return entry.slice(match.index + match[0].length).replace(/^\r?\n+/, '').trimEnd();
+}
+
+function extractMarkdownSection(entry, heading) {
+  if (!entry) return '';
+  const re = new RegExp(`^## ${escRe(heading)}\\s*$`, 'm');
+  const match = entry.match(re);
+  if (!match) return '';
+  const start = match.index + match[0].length;
+  const rest = entry.slice(start).replace(/^\r?\n+/, '');
+  const next = rest.search(/^## /m);
+  return (next === -1 ? rest : rest.slice(0, next)).trimEnd();
+}
+
+function buildLegacyNarrativeBlock(entry) {
+  if (!entry || extractExistingVerbatim(entry)) return '';
+  const narrative = extractMarkdownSection(entry, 'Narrative');
+  if (!narrative) return '';
+  return `_Earlier app-generated narrative preserved during the schema upgrade. Original submitted text was not available._\n\n<!-- LEGACY_NARRATIVE_START -->\n${narrative}\n<!-- LEGACY_NARRATIVE_END -->`;
+}
+
+function buildVerbatimSessionBlock(inputs) {
+  if (!inputs.length) return '';
+  const messages = inputs.map((text, index) =>
+    `<!-- USER_MESSAGE_START ${index + 1} -->\n${text}\n<!-- USER_MESSAGE_END ${index + 1} -->`
+  );
+  return `<!-- VERBATIM_SESSION_START ${S.sessionDate} -->\n${messages.join('\n\n')}\n<!-- VERBATIM_SESSION_END ${S.sessionDate} -->`;
+}
+
+function ensureDailySchemaV3(entry) {
+  if (!entry.startsWith('---\n')) return entry;
+  const end = entry.indexOf('\n---', 4);
+  if (end === -1) return entry;
+  let yaml = entry.slice(4, end);
+  if (/^schema_version:/m.test(yaml)) {
+    yaml = yaml.replace(/^schema_version:\s*.*$/m, 'schema_version: 3');
+  } else {
+    yaml = `schema_version: 3\n${yaml}`;
+  }
+  if (!/^kind:/m.test(yaml)) yaml = yaml.replace(/^date:/m, 'kind: daily\ndate:');
+  return `---\n${yaml}${entry.slice(end)}`;
+}
+
+function finalizeDailyEntry(modelEntry) {
+  const structured = ensureDailySchemaV3(stripGeneratedVerbatim(modelEntry));
+  const existing = extractExistingVerbatim(S.existingEntry);
+  const legacy = buildLegacyNarrativeBlock(S.existingEntry);
+  const newInputs = S.verbatimInputs.slice(S._verbatimCommittedCount);
+  const current = buildVerbatimSessionBlock(newInputs);
+  const source = [existing || VERBATIM_NOTICE, legacy, current].filter(Boolean).join('\n\n');
+  return `${structured}\n\n## Verbatim\n\n${source}\n`;
+}
+
+function githubContentsUrl(path) {
+  const repo = CREDS.repo.split('/').map(encodeURIComponent).join('/');
+  const encodedPath = path.split('/').map(encodeURIComponent).join('/');
+  return `https://api.github.com/repos/${repo}/contents/${encodedPath}`;
+}
+
+function rememberFileVersion(path, sha) {
+  S._fileVersions[path] = sha;
+}
+
+function originalFileVersion(path) {
+  if (!Object.prototype.hasOwnProperty.call(S._fileVersions, path)) {
+    throw new Error('github_untracked');
+  }
+  return S._fileVersions[path];
 }
 
 // ── GitHub save ───────────────────────────────────────────────────────────────
 async function getFileInfo(path) {
-  const r = await fetch(
-    `https://api.github.com/repos/${CREDS.repo}/contents/${path}`,
-    { headers: { 'Authorization': `Bearer ${CREDS.githubToken}`, 'Accept': 'application/vnd.github.v3+json' } }
-  );
-  if (r.status === 404) return { sha: null, content: null };
+  let r;
+  try {
+    r = await fetch(
+      githubContentsUrl(path),
+      { headers: { 'Authorization': `Bearer ${CREDS.githubToken}`, 'Accept': 'application/vnd.github.v3+json' } }
+    );
+  } catch(err) {
+    throw new Error('github_network');
+  }
+  if (r.status === 404) return { exists: false, sha: null, etag: null, content: null };
   if (r.status === 401) throw new Error('github_401');
   if (r.status === 403) throw new Error('github_403');
+  if (r.status === 429) throw new Error('github_429');
   if (!r.ok) throw new Error(`GitHub check failed ${r.status}`);
   const data = await r.json();
-  return { sha: data.sha, content: b64Decode(data.content.replace(/\n/g, '')) };
+  return {
+    exists: true,
+    sha: data.sha,
+    etag: r.headers.get('etag'),
+    content: b64Decode(data.content.replace(/\n/g, '')),
+  };
 }
 
 // ── GitHub PUT helper ─────────────────────────────────────────────────────────
-// existingSha: pass if already fetched (avoids double getFileInfo); omit to auto-fetch
-async function githubPut(path, content, commitMessage, existingSha) {
-  const sha = existingSha !== undefined ? existingSha : (await getFileInfo(path)).sha;
+// expectedSha must be the SHA captured when the content used for this update was read.
+// null explicitly creates a new file; undefined is rejected to prevent blind overwrites.
+async function githubPut(path, content, commitMessage, expectedSha) {
+  if (expectedSha === undefined) throw new Error('github_untracked');
   const body = { message: commitMessage, content: b64Encode(content) };
-  if (sha) body.sha = sha;
-  const r = await fetch(
-    `https://api.github.com/repos/${CREDS.repo}/contents/${path}`,
-    {
+  if (expectedSha) body.sha = expectedSha;
+  let r;
+  try {
+    r = await fetch(githubContentsUrl(path), {
       method: 'PUT',
       headers: {
         'Authorization': `Bearer ${CREDS.githubToken}`,
@@ -1606,16 +1800,29 @@ async function githubPut(path, content, commitMessage, existingSha) {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),
-    }
-  );
+    });
+  } catch(err) {
+    throw new Error('github_network');
+  }
   if (!r.ok) {
     if (r.status === 401) throw new Error('github_401');
     if (r.status === 403) throw new Error('github_403');
+    if (r.status === 409) throw new Error('github_409');
+    if (r.status === 422) throw new Error('github_422');
+    if (r.status === 429) throw new Error('github_429');
     if (r.status === 404) throw new Error('repo not found — check repo name in config');
-    if (r.status === 422) throw new Error('file conflict — try fetching and saving again');
     const e = await r.json().catch(() => ({}));
     throw new Error(e.message || `GitHub error ${r.status}`);
   }
+  const data = await r.json();
+  const newSha = data.content?.sha || null;
+  rememberFileVersion(path, newSha);
+  return { sha: newSha };
+}
+
+function saveTrackedFile(key, content, commitMessage, params = {}) {
+  const path = filePath(key, params);
+  return githubPut(path, content, commitMessage, originalFileVersion(path));
 }
 
 // ── Save bar cascade ──────────────────────────────────────────────────────────
@@ -1654,11 +1861,21 @@ async function saveEntry() {
   btn.disabled = true;
   setSaveSt('info', 'writing…');
   try {
-    await githubPut(S.pendingPath, S.pendingEntry, `journal: ${S.pendingPath.split('/').pop().replace('.md', '')}`);
+    const savedEntry = S.pendingEntry;
+    const savedVerbatimCount = S.pendingVerbatimCount;
+    await githubPut(
+      S.pendingPath,
+      savedEntry,
+      `journal: ${S.pendingPath.split('/').pop().replace('.md', '')}`,
+      originalFileVersion(S.pendingPath),
+    );
     setSaveSt('ok', 'saved');
     addSys(`saved → ${S.pendingPath}`);
     triggerPostEntryReview();
-    S.pendingEntry = null; S.pendingPath = null;
+    S.existingEntry = savedEntry;
+    S._verbatimCommittedCount = savedVerbatimCount;
+    S._cachedSysPrompt = null;
+    S.pendingEntry = null; S.pendingPath = null; S.pendingVerbatimCount = null;
     try { localStorage.removeItem('ar_drafts'); } catch(e) {}
     setTimeout(() => {
       document.getElementById('save-bar').classList.remove('show');
@@ -1673,7 +1890,7 @@ async function saveEntry() {
 }
 
 function dismissSave() {
-  S.pendingEntry = null; S.pendingPath = null;
+  S.pendingEntry = null; S.pendingPath = null; S.pendingVerbatimCount = null;
   document.getElementById('save-bar').classList.remove('show');
   document.getElementById('save-st').className = '';
   updatePendingBadge();
@@ -1705,7 +1922,7 @@ async function saveState() {
   btn.disabled = true;
   setStateSt('info', 'writing…');
   try {
-    await githubPut('notes/state-of-miles.md', S.pendingState, 'state: update state-of-miles.md');
+    await saveTrackedFile('state', S.pendingState, 'state: update state-of-miles.md');
     S.stateOfMiles = S.pendingState; // update in-memory so current session uses new doc
     S._cachedSysPrompt = null;
     setStateSt('ok', 'saved');
@@ -1748,7 +1965,7 @@ async function savePatterns() {
   btn.disabled = true;
   setPatSt('info', 'writing…');
   try {
-    await githubPut('notes/patterns.md', S.pendingPatterns, 'patterns: update notes/patterns.md');
+    await saveTrackedFile('patterns', S.pendingPatterns, 'patterns: update notes/patterns.md');
     S.patterns = S.pendingPatterns;
     S._cachedSysPrompt = null;
     setPatSt('ok', 'saved');
@@ -1793,7 +2010,7 @@ async function saveGoalsSummary() {
   btn.disabled = true;
   setGoalsSummarySt('info', 'writing…');
   try {
-    await githubPut('notes/goals-summary.md', S.pendingGoalsSummary, 'goals-summary: update notes/goals-summary.md');
+    await saveTrackedFile('goalsSummary', S.pendingGoalsSummary, 'goals-summary: update notes/goals-summary.md');
     S.goals = S.pendingGoalsSummary;
     S._cachedSysPrompt = null;
     setGoalsSummarySt('ok', 'saved');
@@ -1841,7 +2058,7 @@ async function saveInsights() {
   btn.disabled = true;
   setInsightsSt('info', 'writing…');
   try {
-    await githubPut('notes/chat-insights.md', S.pendingInsights, 'insights: update notes/chat-insights.md');
+    await saveTrackedFile('chatInsights', S.pendingInsights, 'insights: update notes/chat-insights.md');
     S.chatInsights = S.pendingInsights;
     S._cachedSysPrompt = null;
     setInsightsSt('ok', 'saved');
@@ -1887,7 +2104,7 @@ async function saveLessons() {
   btn.disabled = true;
   setLessonsSt('info', 'writing…');
   try {
-    await githubPut('notes/lessons.md', S.pendingLessons, 'lessons: update notes/lessons.md');
+    await saveTrackedFile('lessons', S.pendingLessons, 'lessons: update notes/lessons.md');
     S.lessons = S.pendingLessons;
     S._cachedSysPrompt = null;
     setLessonsSt('ok', 'saved');
@@ -1907,16 +2124,18 @@ async function saveLessons() {
 
 // ── Threads auto-save (silent, fire-and-forget) ───────────────────────────────
 async function saveThreads() {
-  if (!S._pendingThreads) return;
+  if (!S._pendingThreads) return true;
   const content = S._pendingThreads;
-  S._pendingThreads = null;
   try {
-    await githubPut('notes/threads.md', content, 'threads: update notes/threads.md');
+    await saveTrackedFile('threads', content, 'threads: update notes/threads.md');
+    if (S._pendingThreads === content) S._pendingThreads = null;
     S.threads = content;
     S._cachedSysPrompt = null;
     addSys('threads updated → notes/threads.md');
+    return true;
   } catch(err) {
     addSys(`threads save failed: ${friendlyError(err)}`);
+    return false;
   }
 }
 
@@ -1971,17 +2190,17 @@ function discardReflections() { S.pendingReflections  = null; document.getElemen
 // only fully successful saves are cleared from pending state; failed saves remain for recovery.
 async function _saveAllPendingAndClear() {
   const jobs = [];
-  if (S.pendingPatterns)     jobs.push({ field: 'pendingPatterns',     p: githubPut('notes/patterns.md',       S.pendingPatterns,     'patterns: update notes/patterns.md') });
-  if (S.pendingGoalsSummary) jobs.push({ field: 'pendingGoalsSummary', p: githubPut('notes/goals-summary.md',  S.pendingGoalsSummary, 'goals-summary: update notes/goals-summary.md') });
-  if (S.pendingInsights)     jobs.push({ field: 'pendingInsights',     p: githubPut('notes/chat-insights.md',  S.pendingInsights,     'insights: update notes/chat-insights.md') });
-  if (S.pendingLessons)      jobs.push({ field: 'pendingLessons',      p: githubPut('notes/lessons.md',        S.pendingLessons,      'lessons: update notes/lessons.md') });
-  if (S.pendingPeople)       jobs.push({ field: 'pendingPeople',       p: githubPut('notes/people-profile.md', S.pendingPeople,       'people: update notes/people-profile.md') });
-  if (S.pendingPeopleNotes)  jobs.push({ field: 'pendingPeopleNotes',  p: githubPut('notes/people-notes.md',   S.pendingPeopleNotes,  'people-notes: update notes/people-notes.md') });
-  if (S.pendingEvolution)    jobs.push({ field: 'pendingEvolution',    p: githubPut('notes/evolution.md',      S.pendingEvolution,    'evolution: update notes/evolution.md') });
+  if (S.pendingPatterns)     jobs.push({ field: 'pendingPatterns',     p: saveTrackedFile('patterns',      S.pendingPatterns,     'patterns: update notes/patterns.md') });
+  if (S.pendingGoalsSummary) jobs.push({ field: 'pendingGoalsSummary', p: saveTrackedFile('goalsSummary',  S.pendingGoalsSummary, 'goals-summary: update notes/goals-summary.md') });
+  if (S.pendingInsights)     jobs.push({ field: 'pendingInsights',     p: saveTrackedFile('chatInsights',  S.pendingInsights,     'insights: update notes/chat-insights.md') });
+  if (S.pendingLessons)      jobs.push({ field: 'pendingLessons',      p: saveTrackedFile('lessons',       S.pendingLessons,      'lessons: update notes/lessons.md') });
+  if (S.pendingPeople)       jobs.push({ field: 'pendingPeople',       p: saveTrackedFile('peopleProfile', S.pendingPeople,       'people: update notes/people-profile.md') });
+  if (S.pendingPeopleNotes)  jobs.push({ field: 'pendingPeopleNotes',  p: saveTrackedFile('peopleNotes',   S.pendingPeopleNotes,  'people-notes: update notes/people-notes.md') });
+  if (S.pendingEvolution)    jobs.push({ field: 'pendingEvolution',    p: saveTrackedFile('evolution',     S.pendingEvolution,    'evolution: update notes/evolution.md') });
   if (S.pendingReflections) {
     jobs.push({ field: 'pendingReflections', p:
-      getFileInfo('notes/reflections.md').then(({ sha, content: existing }) =>
-        githubPut('notes/reflections.md', mergeReflectionsUpdate(existing, S.pendingReflections), 'reflections: update notes/reflections.md', sha)
+      getFileInfo(filePath('reflections')).then(({ sha, content: existing }) =>
+        githubPut(filePath('reflections'), mergeReflectionsUpdate(existing, S.pendingReflections), 'reflections: update notes/reflections.md', sha)
       )
     });
   }
@@ -2008,9 +2227,12 @@ async function _saveAllPendingAndClear() {
       console.warn(`[save all pending] ${jobs[i].field} failed:`, r.reason?.message);
     }
   });
-  // If insights saved and a dependent thread is waiting, save it now.
-  // Thread is dropped if insights failed — it must not outpace its source note.
-  if (insightsSaved && S._pendingThreads) saveThreads();
+  // If insights saved and a dependent thread is waiting, save it before clearing.
+  // Thread is retained if its save fails so it can be retried safely.
+  if (insightsSaved && S._pendingThreads) {
+    const threadsSaved = await saveThreads();
+    if (!threadsSaved) failedNames.push('threads');
+  }
 
   updatePendingBadge();
   if (failedNames.length > 0) {
@@ -2073,7 +2295,7 @@ async function savePeople() {
   btn.disabled = true;
   setPeopleSt('info', 'writing…');
   try {
-    await githubPut('notes/people-profile.md', S.pendingPeople, 'people: update notes/people-profile.md');
+    await saveTrackedFile('peopleProfile', S.pendingPeople, 'people: update notes/people-profile.md');
     S.peopleProfile = S.pendingPeople;
     setPeopleSt('ok', 'saved');
     addSys('people profile updated → notes/people-profile.md');
@@ -2117,7 +2339,7 @@ async function savePeopleNotes() {
   btn.disabled = true;
   setPeopleNotesSt('info', 'writing…');
   try {
-    await githubPut('notes/people-notes.md', S.pendingPeopleNotes, 'people-notes: update notes/people-notes.md');
+    await saveTrackedFile('peopleNotes', S.pendingPeopleNotes, 'people-notes: update notes/people-notes.md');
     S.peopleNotes = S.pendingPeopleNotes;
     setPeopleNotesSt('ok', 'saved');
     addSys('people notes updated → notes/people-notes.md');
@@ -2162,8 +2384,9 @@ async function saveReview() {
   setReviewSt('info', 'writing…');
   try {
     const merged = mergeReviewEntry(S.existingReview, S.pendingReview);
-    await githubPut('goals/review-log.md', merged, 'review: update goals/review-log.md');
+    await saveTrackedFile('reviewLog', merged, 'review: update goals/review-log.md');
     S.reviewLog = merged;
+    S.existingReview = merged;
     setReviewSt('ok', 'saved');
     addSys('review saved → goals/review-log.md');
     triggerPostEntryReview();
@@ -2207,7 +2430,7 @@ async function saveEvolution() {
   btn.disabled = true;
   setEvoSt('info', 'writing…');
   try {
-    await githubPut('notes/evolution.md', S.pendingEvolution, 'evolution: update notes/evolution.md');
+    await saveTrackedFile('evolution', S.pendingEvolution, 'evolution: update notes/evolution.md');
     S.evolution = S.pendingEvolution;
     S.evoTrigger = false;
     try { localStorage.setItem('ar_evo_offered', S.sessionDate); } catch(e) {}
@@ -2288,9 +2511,10 @@ async function saveReflections() {
   setReflectionsSt('info', 'writing…');
   try {
     // Pre-fetch to get existing content for merge — pass sha to avoid double fetch
-    const { sha, content: existing } = await getFileInfo('notes/reflections.md');
+    const reflectionsPath = filePath('reflections');
+    const { sha, content: existing } = await getFileInfo(reflectionsPath);
     const merged = mergeReflectionsUpdate(existing, S.pendingReflections);
-    await githubPut('notes/reflections.md', merged, 'reflections: update notes/reflections.md', sha);
+    await githubPut(reflectionsPath, merged, 'reflections: update notes/reflections.md', sha);
     S.reflections = merged;
     setReflectionsSt('ok', 'saved');
     addSys('reflections updated → notes/reflections.md');
@@ -2307,9 +2531,10 @@ async function saveReflections() {
   }
 }
 
-function showSaveBar(entry, type) {
-  S.pendingEntry = entry;
-  S.pendingPath  = pathFor(type, S.sessionDate);
+function showSaveBar(entry) {
+  S.pendingEntry = finalizeDailyEntry(entry);
+  S.pendingPath  = filePath('daily', { date: S.sessionDate });
+  S.pendingVerbatimCount = S.verbatimInputs.length;
   S._reviewFired = false; // allow patterns review for this entry even if a prior one fired this session
   document.getElementById('save-path').textContent = S.pendingPath;
   document.getElementById('save-go').disabled = false;
@@ -2365,7 +2590,8 @@ async function callClaude(messages, sysOverride = null, retrying = false, maxTok
 // ── Send message ──────────────────────────────────────────────────────────────
 async function sendMsg() {
   const inp = document.getElementById('inp');
-  const txt = inp.value.trim();
+  const raw = inp.value;
+  const txt = raw.trim();
   if (!txt || S.thinking) return;
 
   if (!S.brief && BRIEF_RE.some(t => t.test(txt))) {
@@ -2378,6 +2604,7 @@ async function sendMsg() {
   inp.value = ''; inp.style.height = 'auto';
   addMsg('user', txt);
   S.messages.push({ role: 'user', content: txt });
+  if (!S.reviewMode) S.verbatimInputs.push(raw);
   saveDraft();
 
   S.thinking = true;
@@ -2458,7 +2685,7 @@ async function sendMsg() {
       const last = callMessages[callMessages.length - 1];
       callMessages = [
         ...callMessages.slice(0, -1),
-        { role: 'user', content: `[EARLIER SESSION — extracted; treat as verbatim session content]\n${S._midSessionSummary}\n\n---\n\n${last.content}` },
+        { role: 'user', content: `[EARLIER SESSION — compressed context; not source text]\n${S._midSessionSummary}\n\n---\n\n${last.content}` },
       ];
     }
 
@@ -2526,7 +2753,7 @@ async function sendMsg() {
     if (evolution)    { if (firstBar) S._queuedEvolution    = evolution;    else S.pendingEvolution    = evolution; }
     if (reflections)  { if (firstBar) S._queuedReflections  = reflections;  else S.pendingReflections  = reflections; }
     if (review) showReviewBar(review);
-    else if (entry) showSaveBar(entry, detectType(reply));
+    else if (entry) showSaveBar(entry);
     if (!firstBar) { advanceCascade(); updatePendingBadge(); }
     setStat('ready', S.reviewMode ? `review — ${S.sessionDate}` : `ready — ${S.sessionDate}`);
     // Trigger deep context fetch in background if signaled
@@ -2567,11 +2794,13 @@ function newSess() {
 }
 
 function _clearAndStart() {
-  S.messages = []; S.pendingEntry = null; S.pendingPath = null; S.pendingState = null;
+  S.messages = []; S.pendingEntry = null; S.pendingPath = null; S.pendingVerbatimCount = null; S.pendingState = null;
+  S.verbatimInputs = []; S._verbatimCommittedCount = 0;
   S.brief = false; S.existingEntry = null; S.recentEntries = []; S.stateOfMiles = null;
   S.goals = null; S.patterns = null; S.pendingPatterns = null;
   S.chatInsights = null; S.pendingInsights = null; S._queuedInsights = null;
   S.lessons = null; S.pendingLessons = null; S._queuedLessons = null;
+  S.threads = null; S._pendingThreads = null;
   S.pendingGoalsSummary = null; S._queuedGoalsSummary = null;
   S.deepFetched = false; S._queuedPatterns = null;
   S.peopleProfile = null; S.pendingPeople = null; S._queuedPeople = null;
@@ -2580,7 +2809,8 @@ function _clearAndStart() {
   S.reflections = null; S.pendingReflections = null; S._queuedReflections = null;
   S.reviewMode = false; S.pendingReview = null; S.existingReview = null; S.reviewLog = null;
   S._reviewFired = false; S._reviewRunning = false; S._deepContext = null; S._cachedSysPrompt = null;
-  S._pendingThreads = null; S._midSessionSummary = null; S._summaryCoversThrough = null; S._compressing = false;
+  S._midSessionSummary = null; S._summaryCoversThrough = null; S._compressing = false;
+  S._fileVersions = Object.create(null);
   document.getElementById('pat-bar').classList.remove('show');
   document.getElementById('pat-st').className = '';
   document.getElementById('goals-summary-bar').classList.remove('show');
@@ -2617,7 +2847,7 @@ function _clearAndStart() {
 
 function _initSessionMeta() {
   const today = todayManila();
-  if (hourManila() < 5) {
+  if (hourManila() < 3) {
     const [y, m, d] = today.split('-').map(Number);
     S.sessionDate = new Intl.DateTimeFormat('en-CA', {
       timeZone: 'Asia/Manila', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -2634,26 +2864,30 @@ function _initSessionMeta() {
   if (emptyDay) emptyDay.textContent = S.sessionDow;
 }
 
-// ── Generic GitHub file fetcher (silent) ─────────────────────────────────────
-async function fetchEntry(path) {
-  try {
-    const r = await fetch(
-      `https://api.github.com/repos/${CREDS.repo}/contents/${path}`,
-      { headers: { 'Authorization': `Bearer ${CREDS.githubToken}`, 'Accept': 'application/vnd.github.v3+json' } }
-    );
-    if (!r.ok) return null;
-    const data = await r.json();
-    return b64Decode(data.content.replace(/\n/g, ''));
-  } catch(e) {
-    return null;
-  }
+// ── Generic GitHub file fetcher ───────────────────────────────────────────────
+// Only a genuine 404 becomes null. Authentication, rate-limit, and network
+// failures propagate so the app cannot mistake missing context for empty data.
+async function fetchEntry(path, { required = false, trackVersion = false } = {}) {
+  const info = await getFileInfo(path);
+  if (!info.exists && required) throw new Error(`github_missing:${path}`);
+  if (trackVersion) rememberFileVersion(path, info.sha);
+  return info.content;
+}
+
+function fetchManagedFile(key, params = {}, options = {}) {
+  const spec = FILES[key];
+  const path = filePath(key, params);
+  return fetchEntry(path, {
+    required: options.required ?? spec.required,
+    trackVersion: options.trackVersion ?? true,
+  });
 }
 
 function fetchTodayEntry() {
-  return fetchEntry(`journal/daily/${S.sessionDate.slice(0,4)}/${S.sessionDate}.md`);
+  return fetchManagedFile('daily', { date: S.sessionDate });
 }
 
-// ── Compress entry: YAML frontmatter + first Narrative paragraph only ─────────
+// ── Compress entry: YAML frontmatter + AI-readable summary ───────────────────
 function compressEntry(content) {
   if (!content) return '';
   const parts = [];
@@ -2661,28 +2895,32 @@ function compressEntry(content) {
     const end = content.indexOf('\n---', 3);
     if (end !== -1) parts.push(content.slice(0, end + 4));
   }
-  const narrativeIdx = content.indexOf('## Narrative');
-  if (narrativeIdx !== -1) {
-    const after = content.slice(narrativeIdx + 12).trim();
-    const paraEnd = after.indexOf('\n\n');
-    const para = paraEnd !== -1 ? after.slice(0, paraEnd) : after.slice(0, 400);
-    if (para) parts.push('## Narrative\n' + para);
+  const summary = extractMarkdownSection(content, 'Summary');
+  if (summary) {
+    parts.push('## Summary\n' + summary.slice(0, 1600));
+  } else {
+    const narrative = extractMarkdownSection(content, 'Narrative');
+    if (narrative) {
+      const paraEnd = narrative.indexOf('\n\n');
+      const para = paraEnd !== -1 ? narrative.slice(0, paraEnd) : narrative.slice(0, 400);
+      if (para) parts.push('## Narrative\n' + para);
+    }
   }
   return parts.join('\n\n') || content.slice(0, 500);
 }
 
-function fetchGoals()         { return fetchEntry('notes/goals-summary.md'); }
-function fetchGoalsFull()     { return fetchEntry('goals/current.md'); }
-function fetchPatterns()      { return fetchEntry('notes/patterns.md'); }
-function fetchChatInsights()  { return fetchEntry('notes/chat-insights.md'); }
-function fetchLessons()       { return fetchEntry('notes/lessons.md'); }
-function fetchThreads()       { return fetchEntry('notes/threads.md'); }
-function fetchPeopleProfile() { return fetchEntry('notes/people-profile.md'); }
-function fetchPeopleNotes()   { return fetchEntry('notes/people-notes.md'); }
-function fetchEvolution()      { return fetchEntry('notes/evolution.md'); }
-function fetchReflections()    { return fetchEntry('notes/reflections.md'); }
-function fetchReviewLog()      { return fetchEntry('goals/review-log.md'); }
-function fetchGoalsCurrent()  { return fetchEntry('goals/current.md'); }
+function fetchGoals()         { return fetchManagedFile('goalsSummary'); }
+function fetchGoalsFull()     { return fetchManagedFile('goalsCurrent'); }
+function fetchPatterns()      { return fetchManagedFile('patterns'); }
+function fetchChatInsights()  { return fetchManagedFile('chatInsights'); }
+function fetchLessons()       { return fetchManagedFile('lessons'); }
+function fetchThreads()       { return fetchManagedFile('threads'); }
+function fetchPeopleProfile() { return fetchManagedFile('peopleProfile'); }
+function fetchPeopleNotes()   { return fetchManagedFile('peopleNotes'); }
+function fetchEvolution()     { return fetchManagedFile('evolution'); }
+function fetchReflections()   { return fetchManagedFile('reflections'); }
+function fetchReviewLog()     { return fetchManagedFile('reviewLog'); }
+function fetchGoalsCurrent()  { return fetchManagedFile('goalsCurrent'); }
 
 function parseEvolutionDate(content) {
   if (!content) return null;
@@ -2692,8 +2930,10 @@ function parseEvolutionDate(content) {
 
 function parseLastReviewDate(content) {
   if (!content) return null;
-  const matches = [...content.matchAll(/^## (\d{4}-\d{2}-\d{2})/gm)];
-  return matches.length ? matches[matches.length - 1][1] : null;
+  const dates = [...content.matchAll(/^##[^\n]*?(\d{4}-\d{2}-\d{2})[^\n]*$/gm)]
+    .map(match => match[1])
+    .sort();
+  return dates.length ? dates[dates.length - 1] : null;
 }
 
 function hasIncompleteReview(content) {
@@ -2733,9 +2973,11 @@ async function fetchDeepEntries() {
   const dates = [4,5,6,7,8,9,10].map(n => daysAgo(S.sessionDate, n));
   const results = await Promise.allSettled(
     dates.map(date =>
-      fetchEntry(`journal/daily/${date.slice(0,4)}/${date}.md`).then(content => content ? { date, content } : null)
+      fetchEntry(filePath('daily', { date })).then(content => content ? { date, content } : null)
     )
   );
+  const failed = results.find(result => result.status === 'rejected');
+  if (failed) throw failed.reason;
   return results
     .filter(r => r.status === 'fulfilled' && r.value)
     .map(r => r.value);
@@ -2754,9 +2996,11 @@ async function fetchRecentEntries(count = 3) {
   const dates = Array.from({length: count}, (_, i) => daysAgo(S.sessionDate, i + 1));
   const results = await Promise.allSettled(
     dates.map(date =>
-      fetchEntry(`journal/daily/${date.slice(0,4)}/${date}.md`).then(content => content ? { date, content } : null)
+      fetchEntry(filePath('daily', { date })).then(content => content ? { date, content } : null)
     )
   );
+  const failed = results.find(result => result.status === 'rejected');
+  if (failed) throw failed.reason;
   return results
     .filter(r => r.status === 'fulfilled' && r.value)
     .map(r => r.value);
@@ -2764,7 +3008,7 @@ async function fetchRecentEntries(count = 3) {
 
 // ── Fetch State of Miles doc ──────────────────────────────────────────────────
 function fetchStateOfMiles() {
-  return fetchEntry('notes/state-of-miles.md');
+  return fetchManagedFile('state');
 }
 
 // ── Parse graymatter scores from YAML frontmatter ────────────────────────────
@@ -2855,24 +3099,28 @@ function buildGraymatterTrend(entries) {
 // ── Load session context — used at start + on draft restore ──────────────────
 async function loadSessionContext() {
   const lockFired = S.sessionDate !== todayManila();
-  const [recentEntries, stateOfMiles, goals, patterns, chatInsights, lessons, peopleProfile, peopleNotes, evolution, reviewLog] = await Promise.all([
+  const [existing, recentEntries, stateOfMiles, goals, patterns, chatInsights, lessons, threads, peopleProfile, peopleNotes, evolution, reviewLog] = await Promise.all([
+    fetchTodayEntry(),
     fetchRecentEntries(lockFired ? 4 : 3),
     fetchStateOfMiles(),
     fetchGoals(),
     fetchPatterns(),
     fetchChatInsights(),
     fetchLessons(),
+    fetchThreads(),
     fetchPeopleProfile(),
     fetchPeopleNotes(),
     fetchEvolution(),
     fetchReviewLog(),
   ]);
+  S.existingEntry = existing;
   S.recentEntries = recentEntries;
   S.stateOfMiles  = stateOfMiles;
   S.goals         = goals;
   S.patterns      = patterns;
   S.chatInsights  = chatInsights;
   S.lessons       = lessons;
+  S.threads       = threads;
   S.peopleProfile = peopleProfile;
   S.peopleNotes   = peopleNotes;
   S.evolution     = evolution;
@@ -2895,45 +3143,45 @@ async function startSess() {
     ? `late night in Manila — writing the entry for ${S.sessionDate} (the day just ended)`
     : `${hDisplay} (${h < 8 ? 'early morning' : h >= 22 ? 'late night' : h >= 18 ? 'evening' : 'daytime'})`;
 
-  // Fetch today's entry + recent days + state doc + goals + patterns + chat insights + people + evolution + review log in parallel
-  // When date lock fired, fetch 4 days back — today's slot is empty by definition, so pull an extra day for context
-  const [existing, recentEntries, stateOfMiles, goals, patterns, chatInsights, lessons, threads, peopleProfile, peopleNotes, evolution, reviewLog] = await Promise.all([
-    fetchTodayEntry(),
-    fetchRecentEntries(lockFired ? 4 : 3),
-    fetchStateOfMiles(),
-    fetchGoals(),
-    fetchPatterns(),
-    fetchChatInsights(),
-    fetchLessons(),
-    fetchThreads(),
-    fetchPeopleProfile(),
-    fetchPeopleNotes(),
-    fetchEvolution(),
-    fetchReviewLog(),
-  ]);
-  S.existingEntry  = existing;
-  S.recentEntries  = recentEntries;
-  S.stateOfMiles   = stateOfMiles;
-  S.goals          = goals;
-  S.patterns       = patterns;
-  S.chatInsights   = chatInsights;
-  S.lessons        = lessons;
-  S.threads        = threads;
-  S.peopleProfile  = peopleProfile;
-  S.peopleNotes    = peopleNotes;
-  S.evolution      = evolution;
-  S.reviewLog      = reviewLog;
-  S.evoTrigger     = _computeEvoTrigger(evolution);
-  if (S.evoTrigger) { try { localStorage.setItem('ar_evo_offered', S.sessionDate); } catch(e) {} }
+  try {
+    // Fetch today's entry + recent days + state doc + goals + patterns + chat insights + people + evolution + review log in parallel
+    // When date lock fired, fetch 4 days back — today's slot is empty by definition, so pull an extra day for context
+    const [existing, recentEntries, stateOfMiles, goals, patterns, chatInsights, lessons, threads, peopleProfile, peopleNotes, evolution, reviewLog] = await Promise.all([
+      fetchTodayEntry(),
+      fetchRecentEntries(lockFired ? 4 : 3),
+      fetchStateOfMiles(),
+      fetchGoals(),
+      fetchPatterns(),
+      fetchChatInsights(),
+      fetchLessons(),
+      fetchThreads(),
+      fetchPeopleProfile(),
+      fetchPeopleNotes(),
+      fetchEvolution(),
+      fetchReviewLog(),
+    ]);
+    S.existingEntry  = existing;
+    S.recentEntries  = recentEntries;
+    S.stateOfMiles   = stateOfMiles;
+    S.goals          = goals;
+    S.patterns       = patterns;
+    S.chatInsights   = chatInsights;
+    S.lessons        = lessons;
+    S.threads        = threads;
+    S.peopleProfile  = peopleProfile;
+    S.peopleNotes    = peopleNotes;
+    S.evolution      = evolution;
+    S.reviewLog      = reviewLog;
+    S.evoTrigger     = _computeEvoTrigger(evolution);
+    if (S.evoTrigger) { try { localStorage.setItem('ar_evo_offered', S.sessionDate); } catch(e) {} }
 
-  const openingContent = existing
-    ? `Start the journal session. It is ${timeHint} in Manila. Today already has an entry — load it as context and treat this as a continuation of the same day. When producing the final entry, merge and combine both sessions into one cohesive document — preserve the earlier narrative, append new material, and update graymatter to reflect the full day.
+    const openingContent = existing
+      ? `Start the journal session. It is ${timeHint} in Manila. Today already has an entry — load it as context and treat this as a continuation of the same day. When producing the final entry, update the structured summary and metrics to reflect the full day. Do not reproduce the ## Verbatim section; the app preserves it and appends new user submissions separately.
 
 EXISTING ENTRY:
-${existing}`
-    : `Start the journal session. It is ${timeHint} in Manila.`;
+${stripGeneratedVerbatim(existing)}`
+      : `Start the journal session. It is ${timeHint} in Manila.`;
 
-  try {
     const opening = [{ role: 'user', content: openingContent }];
     const reply = await callClaude(opening);
     hideDots();
@@ -2965,6 +3213,13 @@ function restoreDraft(draft) {
   S.messages    = draft.messages;
   S.sessionDate = draft.date || S.sessionDate;
   S.brief       = draft.brief || false;
+  S.verbatimInputs = Array.isArray(draft.verbatimInputs)
+    ? draft.verbatimInputs.filter(input => typeof input === 'string')
+    : recoverVerbatimInputs(draft.messages);
+  S._verbatimCommittedCount = Math.min(
+    Number.isInteger(draft.verbatimCommittedCount) ? draft.verbatimCommittedCount : 0,
+    S.verbatimInputs.length,
+  );
   S._midSessionSummary = draft.midSessionSummary || null;
   // _summaryCoversThrough is stored as a pre-reload absolute session index, which is no longer
   // valid after reload since S.messages is only the last 20 messages of the old session.
@@ -3005,10 +3260,20 @@ function restoreDraft(draft) {
     }
   });
 
-  setStat('ready', `draft — ${S.sessionDate}`);
+  setStat('thinking', 'restoring context…');
+  S.thinking = true;
+  document.getElementById('send-btn').disabled = true;
 
-  // Background-load context so system prompt is populated when next message fires
-  loadSessionContext();
+  // Load context and original file SHAs before allowing another message or save.
+  loadSessionContext().then(() => {
+    setStat('ready', `draft — ${S.sessionDate}`);
+  }).catch(err => {
+    addSys(`context load failed: ${friendlyError(err)}`);
+    setStat('error', 'context load failed');
+  }).finally(() => {
+    S.thinking = false;
+    document.getElementById('send-btn').disabled = false;
+  });
 }
 
 // ── Init ──────────────────────────────────────────────────────────────────────
@@ -3065,9 +3330,14 @@ function saveCfg() {
   if (!gh  || gh.length  < 10) { setCfgSt('err', 'GitHub token missing');  return; }
   if (!repo)                    { setCfgSt('err', 'Repo name missing');     return; }
 
-  localStorage.setItem('ar_ant',  ant);
-  localStorage.setItem('ar_gh',   gh);
-  localStorage.setItem('ar_repo', repo);
+  try {
+    localStorage.setItem('ar_ant',  ant);
+    localStorage.setItem('ar_gh',   gh);
+    localStorage.setItem('ar_repo', repo);
+  } catch(err) {
+    setCfgSt('err', 'Could not save settings on this device');
+    return;
+  }
 
   setCfgSt('ok', 'saved');
   setTimeout(() => {
@@ -3135,9 +3405,8 @@ function dashRefresh() {
 // ── Dashboard: data fetching ──────────────────────────────────────────────────
 
 function extractNarrativeExcerpt(content) {
-  const m = content.match(/## Narrative\n+([\s\S]+?)(?=\n## |\n---$|$)/);
-  if (!m) return null;
-  const text = m[1].trim();
+  const text = extractMarkdownSection(content, 'Summary') || extractMarkdownSection(content, 'Narrative');
+  if (!text) return null;
   const end = text.search(/[.!?](\s|$)/);
   return end > 0 ? text.slice(0, end + 1) : text.slice(0, 150);
 }
@@ -3147,17 +3416,19 @@ async function fetchDashEntries(days) {
   const dates = Array.from({ length: days }, (_, i) => daysAgo(today, i + 1));
   const results = await Promise.allSettled(
     dates.map(date =>
-      fetchEntry(`journal/daily/${date.slice(0,4)}/${date}.md`)
-        .then(content => {
-          if (!content) return null;
-          const scores    = parseGraymatter(content);
-          const booleans  = parseDashBooleans(content);
-          const narrative = extractNarrativeExcerpt(content);
+      getFileInfo(filePath('daily', { date }))
+        .then(info => {
+          if (!info.exists) return null;
+          const scores    = parseGraymatter(info.content);
+          const booleans  = parseDashBooleans(info.content);
+          const narrative = extractNarrativeExcerpt(info.content);
           const dow       = new Date(date + 'T00:00:00Z').getUTCDay();
-          return scores ? { date, scores, booleans, dow, narrative } : null;
+          return scores ? { date, scores, booleans, dow, narrative, sha: info.sha } : null;
         })
     )
   );
+  const failed = results.find(result => result.status === 'rejected');
+  if (failed) throw failed.reason;
   return results
     .filter(r => r.status === 'fulfilled' && r.value)
     .map(r => r.value)
@@ -3388,10 +3659,9 @@ function parseDashInsights(text) {
   };
 }
 
-async function generateDashInsights(avgs, correlations, patternsContent, people, entryCount, lastDate, goalsSummary, entries) {
+async function generateDashInsights(avgs, correlations, patternsContent, people, entryCount, cacheKey, goalsSummary, entries) {
   if (entryCount < 3) return { overview: '', obs: [], missions: [], blindSpot: '' };
 
-  const cacheKey = `${lastDate}_${entryCount}`;
   try {
     const cached = JSON.parse(localStorage.getItem('ar_dash_cache') || 'null');
     if (cached && cached.key === cacheKey) return cached.insights;
@@ -3749,22 +4019,32 @@ async function loadDash() {
   el.innerHTML = '<div class="dash-loading">reading your archive…</div>';
 
   try {
-    const [entries, patternsContent, peopleContent, evolutionContent, goalsSummary] = await Promise.all([
+    const [entries, patternsFile, peopleFile, evolutionFile, goalsFile] = await Promise.all([
       fetchDashEntries(14),
-      fetchEntry('notes/patterns.md'),
-      fetchEntry('notes/people-profile.md'),
-      fetchEntry('notes/evolution.md'),
-      fetchEntry('notes/goals-summary.md'),
+      getFileInfo(filePath('patterns')),
+      getFileInfo(filePath('peopleProfile')),
+      getFileInfo(filePath('evolution')),
+      getFileInfo(filePath('goalsSummary')),
     ]);
 
+    const patternsContent  = patternsFile.content;
+    const peopleContent    = peopleFile.content;
+    const evolutionContent = evolutionFile.content;
+    const goalsSummary     = goalsFile.content;
     const people     = parsePeopleProfile(peopleContent);
     const evoEntries = parseEvolutionEntries(evolutionContent);
     const avgs       = computeDashAverages(entries);
     const correlations = computeCorrelations(entries);
-    const lastDate   = entries.length ? entries[entries.length - 1].date : todayManila();
+    const cacheKey = [
+      ...entries.map(entry => `${entry.date}:${entry.sha}`),
+      `patterns:${patternsFile.sha || 'missing'}`,
+      `people:${peopleFile.sha || 'missing'}`,
+      `evolution:${evolutionFile.sha || 'missing'}`,
+      `goals:${goalsFile.sha || 'missing'}`,
+    ].join('|');
 
     // Render structure immediately with computed data, then fill in AI insights
-    const insights = await generateDashInsights(avgs, correlations, patternsContent, people, entries.length, lastDate, goalsSummary, entries);
+    const insights = await generateDashInsights(avgs, correlations, patternsContent, people, entries.length, cacheKey, goalsSummary, entries);
     renderDash(entries, people, patternsContent, evoEntries, insights);
   } catch(err) {
     if (el) el.innerHTML = `<div class="dash-loading">could not load — ${err.message}</div>`;

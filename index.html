@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
 <title>Archive</title>
-<link rel="stylesheet" href="miles-archive.css?v=2">
+<link rel="stylesheet" href="miles-archive.css?v=3">
 </head>
 <body>
 <div class="constellation" id="stars"></div>
@@ -36,7 +36,7 @@
   <div id="pat-bar">
     <div id="pat-top">
       <span id="pat-lbl">Patterns update</span>
-      <span id="pat-path">notes/patterns.md</span>
+      <span id="pat-path" data-file-key="patterns"></span>
     </div>
     <div id="pat-row">
       <button id="pat-go" onclick="savePatterns()">Save to GitHub →</button>
@@ -49,7 +49,7 @@
   <div id="goals-summary-bar">
     <div id="goals-summary-top">
       <span id="goals-summary-lbl">Goals summary update</span>
-      <span id="goals-summary-path">notes/goals-summary.md</span>
+      <span id="goals-summary-path" data-file-key="goalsSummary"></span>
     </div>
     <div id="goals-summary-row">
       <button id="goals-summary-go" onclick="saveGoalsSummary()">Save to GitHub →</button>
@@ -62,7 +62,7 @@
   <div id="insights-bar">
     <div id="insights-top">
       <span id="insights-lbl">Chat insights update</span>
-      <span id="insights-path">notes/chat-insights.md</span>
+      <span id="insights-path" data-file-key="chatInsights"></span>
     </div>
     <div id="insights-row">
       <button id="insights-go" onclick="saveInsights()">Save to GitHub →</button>
@@ -75,7 +75,7 @@
   <div id="lessons-bar">
     <div id="lessons-top">
       <span id="lessons-lbl">Lessons update</span>
-      <span id="lessons-path">notes/lessons.md</span>
+      <span id="lessons-path" data-file-key="lessons"></span>
     </div>
     <div id="lessons-row">
       <button id="lessons-go" onclick="saveLessons()">Save to GitHub →</button>
@@ -88,7 +88,7 @@
   <div id="state-bar">
     <div id="state-top">
       <span id="state-lbl">State doc update</span>
-      <span id="state-path">notes/state-of-miles.md</span>
+      <span id="state-path" data-file-key="state"></span>
     </div>
     <div id="state-row">
       <button id="state-go" onclick="saveState()">Save to GitHub →</button>
@@ -100,7 +100,7 @@
   <div id="people-bar">
     <div id="people-top">
       <span id="people-lbl">People profile update</span>
-      <span id="people-path">notes/people-profile.md</span>
+      <span id="people-path" data-file-key="peopleProfile"></span>
     </div>
     <div id="people-row">
       <button id="people-go" onclick="savePeople()">Save to GitHub →</button>
@@ -113,7 +113,7 @@
   <div id="people-notes-bar">
     <div id="people-notes-top">
       <span id="people-notes-lbl">People notes update</span>
-      <span id="people-notes-path">notes/people-notes.md</span>
+      <span id="people-notes-path" data-file-key="peopleNotes"></span>
     </div>
     <div id="people-notes-row">
       <button id="people-notes-go" onclick="savePeopleNotes()">Save to GitHub →</button>
@@ -126,7 +126,7 @@
   <div id="evo-bar">
     <div id="evo-top">
       <span id="evo-lbl">Evolution entry</span>
-      <span id="evo-path">notes/evolution.md</span>
+      <span id="evo-path" data-file-key="evolution"></span>
     </div>
     <div id="evo-row">
       <button id="evo-go" onclick="saveEvolution()">Save to GitHub →</button>
@@ -139,7 +139,7 @@
   <div id="reflections-bar">
     <div id="reflections-top">
       <span id="reflections-lbl">Reflections update</span>
-      <span id="reflections-path">notes/reflections.md</span>
+      <span id="reflections-path" data-file-key="reflections"></span>
     </div>
     <div id="reflections-row">
       <button id="reflections-go" onclick="saveReflections()">Save to GitHub →</button>
@@ -152,7 +152,7 @@
   <div id="review-bar">
     <div id="review-top">
       <span id="review-lbl">Review ready</span>
-      <span id="review-path">goals/review-log.md</span>
+      <span id="review-path" data-file-key="reviewLog"></span>
     </div>
     <div id="review-row">
       <button id="review-go" onclick="saveReview()">Save to GitHub →</button>
@@ -291,7 +291,7 @@
   </div>
 </div>
 
-<script src="miles-archive.js?v=2"></script>
+<script src="miles-archive.js?v=4"></script>
 <script>
 (function(){
   var c = document.getElementById('stars');
