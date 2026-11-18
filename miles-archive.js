@@ -87,7 +87,6 @@ const S = {
   _queuedReflections: null,  // reflection update queued behind earlier save bars
   reviewMode:         false, // whether current session is a review session
   reviewSystemPrompt: null,  // frozen review prompt reused for every review turn
-  finalizing:         false, // true only during the dedicated entry-generation call
   pendingReview:      null,  // review content pending save
   existingReview:     null,  // current review-log.md content (for incomplete merge)
   reviewLog:          null,  // fetched review-log.md (for overdue check)
@@ -456,7 +455,7 @@ Anytime (fallback):
 6. Transition to numbers when the narrative feels complete: "Okay — let's do the numbers."
    If graymatter was already collected in the existing entry, confirm or update scores rather than re-collecting from scratch.
 7. Collect all graymatter fields. Weave context from the full day into the narrative.
-8. When everything is collected and the reflection items are confirmed, emit exactly <<<READY_TO_FINALIZE>>>. Do not write the entry yourself; the app makes a separate finalization call.
+8. When everything is collected and the reflection items are confirmed, output the complete entry wrapped in <<<ENTRY_START>>> / <<<ENTRY_END>>> markers (see OUTPUT FORMAT), after one short plain-prose line. Never say the entry is saved — the app shows a save button.
 
 ${S.existingEntry ? `SAME-DAY CONTINUATION (when existing entry is loaded):
 - Do not repeat questions already answered in the existing entry.
@@ -1051,7 +1050,9 @@ function mergePatternsUpdate(currentDoc, updateDoc) {
     // Match header + all following lines that don't start a new ## section
     const secRe = new RegExp(`^${escRe(header)}(\\n(?!## ).*)*`, 'm');
     if (secRe.test(result)) {
-      result = result.replace(secRe, newContent + '\n\n');
+      // Function replacer: a string would expand $& / $1 sequences in the content.
+      // Keep the --- separator the section regex swallows.
+      result = result.replace(secRe, m => newContent + (/\n+---\s*$/.test(m) ? '\n\n---\n\n' : '\n\n'));
     } else if (/^## Declined/m.test(result)) {
       // New section — insert before ## Declined
       result = result.replace(/^## Declined/m, `${newContent}\n\n---\n\n## Declined`);
@@ -1385,6 +1386,7 @@ async function initReviewMode() {
     }
 
     const sysPrompt = buildReviewPrompt(incompleteBlock, goalsCurrent);
+    S.reviewSystemPrompt = sysPrompt; // reused by sendMsg for every review turn
     const openingContent = incomplete
       ? `Continue the review. It is ${S.sessionDow}, ${S.sessionDate} in Manila.`
       : `Start the review session. It is ${S.sessionDow}, ${S.sessionDate} in Manila.`;
@@ -1764,7 +1766,8 @@ async function getFileInfo(path) {
   try {
     r = await fetch(
       githubContentsUrl(path),
-      { headers: { 'Authorization': `Bearer ${CREDS.githubToken}`, 'Accept': 'application/vnd.github.v3+json' } }
+      // no-store: a cached response (GitHub allows ~60s) returns a stale SHA and the PUT then 409/422s
+      { cache: 'no-store', headers: { 'Authorization': `Bearer ${CREDS.githubToken}`, 'Accept': 'application/vnd.github.v3+json' } }
     );
   } catch(err) {
     throw new Error('github_network');
@@ -2697,9 +2700,15 @@ async function sendMsg() {
       ];
       S._deepContext = null;
     }
-    const reply = await callClaude(callMessages, null, false, 8192);
+    const reply = await callClaude(callMessages, S.reviewMode ? S.reviewSystemPrompt : null, false, 8192);
     hideDots();
     const entry        = S.reviewMode ? null : extractEntry(reply);
+    if (!S.reviewMode && !entry && reply.includes('<<<ENTRY_START>>>')) {
+      addSys('entry was cut off before it finished — say "write it up" to retry');
+    }
+    if (reply.includes('<<<READY_TO_FINALIZE>>>')) {
+      addSys('entry was not generated — say "write it up" to retry');
+    }
     const review       = S.reviewMode ? extractReview(reply) : null;
     const state        = extractState(reply);
     const patterns     = extractPatterns(reply);
@@ -2726,7 +2735,7 @@ async function sendMsg() {
     if (peopleNotes)  disp = disp.replace(/<<<PEOPLE_NOTES_START>>>[\s\S]*?<<<PEOPLE_NOTES_END>>>/g, '').trim();
     if (evolution)    disp = disp.replace(/<<<EVOLUTION_START>>>[\s\S]*?<<<EVOLUTION_END>>>/g, '').trim();
     if (reflections)  disp = disp.replace(/<<<REFLECTIONS_START>>>[\s\S]*?<<<REFLECTIONS_END>>>/g, '').trim();
-    disp = disp.replace(/<<<FETCH_DEEP>>>/g, '').trim();
+    disp = disp.replace(/<<<FETCH_DEEP>>>|<<<READY_TO_FINALIZE>>>/g, '').trim();
     const dispContent = disp || 'Done.';
     addMsg('assistant', dispContent);
     S.messages.push({ role: 'assistant', content: dispContent });
@@ -2809,6 +2818,7 @@ function _clearAndStart() {
   S.reflections = null; S.pendingReflections = null; S._queuedReflections = null;
   S.reviewMode = false; S.pendingReview = null; S.existingReview = null; S.reviewLog = null;
   S._reviewFired = false; S._reviewRunning = false; S._deepContext = null; S._cachedSysPrompt = null;
+  S.reviewSystemPrompt = null;
   S._midSessionSummary = null; S._summaryCoversThrough = null; S._compressing = false;
   S._fileVersions = Object.create(null);
   document.getElementById('pat-bar').classList.remove('show');
@@ -3265,14 +3275,14 @@ function restoreDraft(draft) {
   document.getElementById('send-btn').disabled = true;
 
   // Load context and original file SHAs before allowing another message or save.
+  // On failure, stay locked: without file SHAs every save would fail with github_untracked.
   loadSessionContext().then(() => {
     setStat('ready', `draft — ${S.sessionDate}`);
-  }).catch(err => {
-    addSys(`context load failed: ${friendlyError(err)}`);
-    setStat('error', 'context load failed');
-  }).finally(() => {
     S.thinking = false;
     document.getElementById('send-btn').disabled = false;
+  }).catch(err => {
+    addSys(`context load failed: ${friendlyError(err)} — reload the page to retry`);
+    setStat('error', 'context load failed');
   });
 }
 
