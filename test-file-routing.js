@@ -114,7 +114,7 @@ AI-generated text that must never be trusted as source.`;
   `);
   const finalized = evaluate(`finalizeDailyEntry(${JSON.stringify(modelEntry)})`);
   assert.match(finalized, /^---\nschema_version: 3\nkind: daily/m);
-  assert.ok(finalized.includes(`<!-- USER_MESSAGE_START 1 -->\n${rawFirst}\n<!-- USER_MESSAGE_END 1 -->`));
+  assert.ok(finalized.includes(`<!-- VERBATIM_SESSION_START 2026-10-12 -->\n${rawFirst}\n<!-- VERBATIM_SESSION_END 2026-10-12 -->`));
   assert.ok(!finalized.includes('AI-generated text that must never be trusted as source.'));
 
   const rawSecond = 'Second submission — punctuation, spacing, and voice stay mine.';
@@ -127,6 +127,12 @@ AI-generated text that must never be trusted as source.`;
   assert.equal(occurrences(continued, rawFirst), 1);
   assert.equal(occurrences(continued, rawSecond), 1);
   assert.ok(!evaluate(`compressEntry(${JSON.stringify(continued)})`).includes(rawSecond));
+
+  const bevel = 'Sleep score 72. Recovery: 78%. Resting HR 65.3. HRV: 36.2. SpO2 84%. Strain 12%.';
+  assert.equal(evaluate(`shouldIncludeVerbatim(${JSON.stringify(bevel)})`), false);
+  assert.equal(evaluate(`shouldIncludeVerbatim('Yes')`), false);
+  assert.equal(evaluate(`shouldIncludeVerbatim('4, 0, 2, 3, 3')`), false);
+  assert.equal(evaluate(`shouldIncludeVerbatim('Feeling normal')`), true);
 
   const legacyEntry = `---
 date: 2026-10-12

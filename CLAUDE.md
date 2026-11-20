@@ -53,7 +53,7 @@ No hardcoded keys. Stored in `localStorage`:
 
 **Optimistic concurrency:** session context reads retain each file's GitHub SHA in `S._fileVersions`. Every replacement save must use that original SHA through `saveTrackedFile()` so an edit made elsewhere during the session produces a conflict instead of being overwritten. Append/merge saves may refetch immediately before merging, but must pass that fetched SHA explicitly.
 
-**Journal schema:** new daily entries use `schema_version: 3` and `kind: daily`. The model writes a compact `## Summary` plus structured health/reflection sections. The app—not the model—appends `## Verbatim` from exact textarea submissions stored in `S.verbatimInputs`. Same-day saves preserve the existing verbatim body and append only inputs after `S._verbatimCommittedCount`. Parsers remain tolerant of legacy entries, v1 structured entries, and v2 narrative entries.
+**Journal schema:** new daily entries use `schema_version: 3` and `kind: daily` while retaining the July structure: `## Health`, `## Narrative`, `## Graymatter`, and `## Reflection`. The app—not the model—appends readable `## Verbatim` paragraphs from qualifying exact textarea submissions stored in `S.verbatimInputs`. Detected Bevel payloads and questionnaire residue are excluded; short original thoughts may still qualify. Same-day saves preserve the existing verbatim body and append only inputs after `S._verbatimCommittedCount`. Parsers remain tolerant of legacy entries, v1 structured entries, v2 narrative entries, and earlier v3 summary entries.
 
 **Entry markers:** Claude wraps completed entries in `<<<ENTRY_START>>>` / `<<<ENTRY_END>>>`. `extractEntry()` depends on these exact strings.
 
@@ -68,7 +68,7 @@ No hardcoded keys. Stored in `localStorage`:
 `getSysPrompt()` memoizes `buildSysPrompt()` in `S._cachedSysPrompt`. Sections joined with `\n\n`, filtered for truthiness:
 
 ```
-identity → context → stateDoc → goalsContext → patternsContext → chatInsightsContext → lessonsContext → threadsContext → peopleNotesContext → peopleContext → recentContext → graymatterTrend → reflectionTrend → trendAwareness → sessionOpeners → fetchDeep → coaching → reviewOverdue → briefMode → reflectionElicitation → graymatter → protocol → output → voice → writePreamble → stateUpdate → goalsSummaryUpdate → chatInsightsUpdate → lessonsUpdate → threadsUpdate → peopleNotesUpdate → peopleUpdate → evolutionUpdate → reflectionsUpdate → misc
+context → stateDoc → goalsContext → patternsContext → chatInsightsContext → lessonsContext → threadsContext → peopleNotesContext → peopleContext → recentContext → graymatterTrend → reflectionTrend → trendAwareness → sessionOpeners → reviewOverdue → briefMode → protocol → output → stateUpdate → goalsSummaryUpdate → chatInsightsUpdate → lessonsUpdate → threadsUpdate → peopleNotesUpdate → peopleUpdate → evolutionUpdate → reflectionsUpdate
 ```
 
 Non-obvious notes:
@@ -79,6 +79,7 @@ Non-obvious notes:
 - `evolutionUpdate` only injected when 90+ days since last entry (or none exists) and 7+ days since last offered
 - `lessonsUpdate` suppressed when `S.brief === true` OR `S.reviewMode === true` — lessons do not emit in review sessions
 - `threadsUpdate` outputs `<<<THREADS_START>>>` / `<<<THREADS_END>>>` markers; threads.md is auto-saved silently after insights bar confirms — no separate save bar
+- The latest 24 messages remain verbatim in model context. Once 6+ turns fall out of that window they are batched into a bounded (~4,500 char) temporary session ledger that is persisted only with the local draft and cleared on a new session.
 
 **File distinctions:**
 - `patterns.md` = what the *data* shows — behavioral/health correlations confirmed across journal entries and Garmin data. Answers: *what does the record show?* Sections: HEALTH, BEHAVIORAL, EMOTIONAL only. No GOALS section — goal status tracking belongs in `goals-summary.md`.

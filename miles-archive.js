@@ -95,7 +95,7 @@ const S = {
   _deepContext:       null,  // ephemeral deep-fetch context — injected once into next call
   _cachedSysPrompt:   null,  // memoized system prompt — cleared when state changes mid-session
   _pinnedContextCount:   4,  // messages always preserved from session start (opening exchange + Bevel data)
-  _midSessionSummary:    null, // compressed extraction of the drop zone — injected into every subsequent call this session
+  _midSessionSummary:    null, // temporary structured session ledger — injected into every subsequent call this session
   _summaryCoversThrough: null, // last S.messages index covered by _midSessionSummary (see restoreDraft for post-reload semantics)
   _compressing:          false, // true while a compression call is in flight — blocks concurrent jobs
   _maintenanceRunning:   false, // post-save routing/update pipeline in flight
@@ -460,7 +460,7 @@ Anytime (fallback):
 ${S.existingEntry ? `SAME-DAY CONTINUATION (when existing entry is loaded):
 - Do not repeat questions already answered in the existing entry.
 - The final output must be ONE combined entry — not two separate sections.
-- Summary: update the concise bullets to cover the full day.
+- Narrative: update the cohesive account to cover the full day.
 - Graymatter: use the most accurate/updated scores across both sessions.
 - Flags: carry forward any flags from the earlier entry plus any new ones.
 - Notes: append new Notability content to existing notes.
@@ -501,11 +501,11 @@ reflection:
   memory: "[one sentence — a moment, image, or feeling worth holding]"
 ---
 
-## Summary
-- [3–7 concise bullets covering the day's important events, health context, feelings, decisions, and unresolved threads. Use specific names and facts. This is a derived index, not an imitation of Miles's voice.]
-
 ## Health
 [Formatted health content from bevel.ai — readable prose or structured list.]
+
+## Narrative
+[A cohesive account of the day in plain, specific prose. Preserve the events, feelings, decisions, and unresolved threads that mattered. This is derived journal narrative, not invented source text.]
 
 ## Graymatter
 **Physical**
@@ -545,9 +545,9 @@ reflection:
 [one sentence]
 <<<ENTRY_END>>>
 
-Do not output a ## Verbatim section. The app appends Miles's exact textarea submissions after your structured entry. You may use those submissions to write the Summary, but never reconstruct, clean, quote, or paraphrase them as source text.
+Do not output a ## Verbatim section. The app appends qualifying exact textarea submissions after your structured entry. You may use submissions to write the Narrative, but never reconstruct, clean, quote, or paraphrase them as source text.
 
-Notes on the format: YAML is for machine retrieval. Summary is the compact AI-readable index. Verbatim source text is app-owned and remains the historical record. No date in section headers. For same-day continuation: produce one merged structured entry covering the full day; the app carries the existing verbatim record forward and appends only new submissions.
+Notes on the format: preserve the established July entry structure: YAML, Health, Narrative, Graymatter, Reflection. Verbatim source text is app-owned and remains the historical record. No date in section headers. For same-day continuation: produce one merged structured entry covering the full day; the app carries the existing verbatim record forward and appends only new qualifying submissions.
 
 Weekly/monthly reviews and clinical summaries require a dedicated session mode and must not be emitted from a daily session.`;
 
@@ -951,7 +951,7 @@ The file has three top-level sections (## Gratitude, ## Wins, ## Memory). Each l
 Exactly one line per type per session — specificity over quantity.
 Always emit this block after every daily entry — it is not optional.`;
 
-  const prompt = [context, stateDoc, goalsContext, patternsContext, chatInsightsContext, lessonsContext, threadsContext, peopleNotesContext, peopleContext, recentContext, graymatterTrend, reflectionTrend, trendAwareness, sessionOpeners, reviewOverdue, briefMode, protocol]
+  const prompt = [context, stateDoc, goalsContext, patternsContext, chatInsightsContext, lessonsContext, threadsContext, peopleNotesContext, peopleContext, recentContext, graymatterTrend, reflectionTrend, trendAwareness, sessionOpeners, reviewOverdue, briefMode, protocol, output, stateUpdate, goalsSummaryUpdate, chatInsightsUpdate, lessonsUpdate, threadsUpdate, peopleNotesUpdate, peopleUpdate, evolutionUpdate, reflectionsUpdate]
     .filter(Boolean)
     .join('\n\n');
 
@@ -1077,10 +1077,14 @@ async function triggerPostEntryReview() {
   const base = S.pendingEntry
     ? `TODAY'S ENTRY (structured summary only):\n${compressEntry(S.pendingEntry)}`
     : S.messages.slice(-10).map(m => `[${m.role.toUpperCase()}]: ${m.content.slice(0, 400)}`).join('\n\n');
-  // Include mid-session summary so patterns review sees the full session, not just the live window
+  // Include the continuity ledger so the review sees the full session; exact words are the evidence
+  const verbatimEvidence = (S.verbatimInputs || []).filter(shouldIncludeVerbatim);
+  const verbatimBlock = verbatimEvidence.length
+    ? `MILES'S EXACT WORDS (evidence):\n${verbatimEvidence.join('\n\n')}\n\n`
+    : '';
   const sessionSummary = S._midSessionSummary
-    ? `[EARLIER SESSION CONTENT]\n${S._midSessionSummary}\n\n${base}`
-    : base;
+    ? `${verbatimBlock}[CONTINUITY LEDGER — derived summary, not evidence. Cite only the exact words, the entry, or the messages; never the ledger alone.]\n${S._midSessionSummary}\n\n${base}`
+    : `${verbatimBlock}${base}`;
 
   const reviewMessages = [{
     role: 'user',
@@ -1114,26 +1118,23 @@ async function triggerPostEntryReview() {
   }
 }
 
-// ── Mid-session compression ───────────────────────────────────────────────────
-// Extracts stories, insights, and unresolved tensions from a slice of S.messages
-// that has fallen out of the live context window. Called fire-and-forget from
-// sendMsg(); result is stored in S._midSessionSummary and injected persistently
-// into every subsequent call this session.
+// ── Temporary session ledger ──────────────────────────────────────────────────
+// Extracts continuity-critical details from messages leaving the live window.
+// The ledger is draft-only, bounded, and discarded with the session.
 //
 // Output is designed to be append-safe: no framing preamble, self-contained
 // entries only. Multiple compression outputs are concatenated with a --- separator.
 async function compressMiddle(messages) {
-  const prompt = `Extract the following content from this session segment. Output self-contained facts, events, and insights — no framing like "earlier in this session" or "the conversation discussed." Write directly. This output may be concatenated with other extracted segments; each entry must stand alone.
+  const prompt = `Maintain a compact temporary session ledger for continuity while Miles writes today's journal entry. Extract only information needed to keep the conversation coherent. Use these headings when applicable:
 
-STORIES: Every distinct thing Miles narrated about her life — events, experiences, situations she described. Preserve names, specific details, emotional weight, and what remained unresolved. Do not merge or compress separate stories. If she told four stories, list four entries.
+FACTS AND EVENTS: Specific things Miles narrated, with names and concrete details.
+FEELINGS AND WORDING: Her emotional state and short exact phrases whose wording carries meaning.
+DECISIONS AND PREFERENCES: Choices, boundaries, format preferences, and corrections Miles made to the assistant. Treat these as pinned instructions for the rest of the session.
+INSIGHTS SURFACED: Reframes or mechanisms Miles engaged with, stated directly.
+OPEN: Unanswered questions, unfinished stories, and unresolved tensions.
+FLAGGED TO SAVE: Anything Miles explicitly asked to note, remember, or save.
 
-INSIGHTS SURFACED: Every reframe, named pattern, mechanism explained, or distinction the assistant offered that Miles engaged with. Write the actual content — the insight itself — not a pointer to it. If specific phrasing landed, keep that phrasing.
-
-FLAGGED TO SAVE: Anything Miles explicitly asked to note, remember, save, or add to records.
-
-UNRESOLVED: Anything Miles raised that was not resolved, deflected, or left hanging — a tension, a question she returned to, something she seemed to be carrying.
-
-Omit sections with no entries. No commentary, no transitions, no framing preamble.`;
+Do not write a recap or analysis. Do not omit a correction because it seems minor. Use self-contained bullets, merge duplicates, and omit empty headings. This ledger is temporary context, not journal source text.`;
 
   const formatted = messages.map(m => `[${m.role.toUpperCase()}]: ${m.content}`).join('\n\n');
   const reply = await callClaude(
@@ -1423,7 +1424,7 @@ function saveDraft() {
     const drafts = JSON.parse(localStorage.getItem('ar_drafts') || '[]');
     drafts.unshift({
       date:                 S.sessionDate,
-      messages:             S.messages.slice(-20),
+      messages:             S.messages.slice(-28),
       brief:                S.brief,
       verbatimInputs:       S.verbatimInputs,
       verbatimCommittedCount: S._verbatimCommittedCount,
@@ -1679,7 +1680,7 @@ function extractReview(txt)       { return extractBetween(txt, '<<<REVIEW_START>
 // The model owns the compact structured entry. The app owns source preservation:
 // exact textarea submissions are appended after the structured sections and are
 // never accepted from model output.
-const VERBATIM_NOTICE = '_App-captured source text. Preserved exactly as submitted; AI responses are not included._';
+const VERBATIM_NOTICE = '_Qualifying app-captured source text. Preserved exactly as submitted; Bevel data, questionnaire residue, and AI responses are not included._';
 
 function stripGeneratedVerbatim(entry) {
   const match = entry.match(/^## Verbatim\s*$/m);
@@ -1712,11 +1713,34 @@ function buildLegacyNarrativeBlock(entry) {
 }
 
 function buildVerbatimSessionBlock(inputs) {
-  if (!inputs.length) return '';
-  const messages = inputs.map((text, index) =>
-    `<!-- USER_MESSAGE_START ${index + 1} -->\n${text}\n<!-- USER_MESSAGE_END ${index + 1} -->`
-  );
-  return `<!-- VERBATIM_SESSION_START ${S.sessionDate} -->\n${messages.join('\n\n')}\n<!-- VERBATIM_SESSION_END ${S.sessionDate} -->`;
+  const paragraphs = inputs.filter(shouldIncludeVerbatim);
+  if (!paragraphs.length) return '';
+  return `<!-- VERBATIM_SESSION_START ${S.sessionDate} -->\n${paragraphs.join('\n\n')}\n<!-- VERBATIM_SESSION_END ${S.sessionDate} -->`;
+}
+
+function isBevelInput(text) {
+  const lower = text.toLowerCase();
+  const signals = [
+    'sleep score', 'recovery:', 'resting hr', 'hrv:', 'spo2', 'strain',
+    'sleep bank', 'cardio load', 'muscle freshness', 'non-activity stress',
+  ];
+  return signals.filter(signal => lower.includes(signal)).length >= 3;
+}
+
+function isQuestionnaireResidue(text) {
+  const compact = text.trim().toLowerCase().replace(/[✨.!,]/g, '').trim();
+  if (/^(yes|no|nothing|none|n\/a|na)(\s+(but\s+)?\w+){0,3}$/.test(compact)) return true;
+  if (/^[1-5](\s*[,/]\s*[0-5]){2,}$/.test(compact)) return true;
+  if (/^(write it up|save it|is that all|are we done|no other files to write)\??$/.test(compact)) return true;
+  return false;
+}
+
+function shouldIncludeVerbatim(text) {
+  const trimmed = text.trim();
+  if (!trimmed || isBevelInput(trimmed) || isQuestionnaireResidue(trimmed)) return false;
+  if (trimmed.length > 80) return true;
+  // Short original thoughts still carry tone; bare data collection answers do not.
+  return /[a-zà-ÿ]{3,}/i.test(trimmed) && !/^(yes|no)\b/i.test(trimmed);
 }
 
 function ensureDailySchemaV3(entry) {
@@ -2618,19 +2642,19 @@ async function sendMsg() {
   try {
     // ── Session context windows ────────────────────────────────────────────────
     // pinned window:  S.messages.slice(0, _pinnedContextCount)   — opening exchange, always sent verbatim
-    // live window:    S.messages.slice(-16)                       — recent turns, always sent verbatim
+    // live window:    S.messages.slice(-24)                       — recent turns, always sent verbatim
     // drop zone:      messages between pinned and live            — compressed when large enough
     // covered zone:   messages up to index _summaryCoversThrough  — already in _midSessionSummary
     //
-    // Compression fires fire-and-forget when the drop zone exceeds 4 messages and no job is in
-    // flight. One-turn lag is accepted: the summary is available on the next turn, not the current.
+    // Ledger extraction fires once 6+ messages have left the live window (batched to limit API calls). Until the job
+    // finishes, that unsummarized drop zone remains in callMessages so continuity has no gap.
     // ─────────────────────────────────────────────────────────────────────────
     const pinnedCount = S._pinnedContextCount;
-    const liveCount   = 16;
+    const liveCount   = 24;
     const dropEnd     = S.messages.length - liveCount; // exclusive: index where live window starts
     const dropCount   = dropEnd - pinnedCount;          // number of messages currently in the drop zone
 
-    if (dropCount > 4 && !S._compressing) {
+    if (dropCount >= 6 && !S._compressing) {
       const sessionDate = S.sessionDate;
       if (!S._midSessionSummary) {
         // First compression: summarize the entire current drop zone
@@ -2650,13 +2674,12 @@ async function sendMsg() {
         compressMiddle(S.messages.slice(S._summaryCoversThrough + 1, dropEnd)).then(async summary => {
           if (S.sessionDate !== sessionDate) return; // stale-session guard
           const appended = S._midSessionSummary + '\n\n---\n\n' + summary;
-          // If the accumulated summary is growing large, recompress it into a single pass
-          // to prevent unbounded token growth. Threshold: ~4 000 chars (~1 000 tokens).
-          if (appended.length > 4000) {
+          // Keep the temporary ledger bounded at roughly 1,500 tokens.
+          if (appended.length > 4500) {
             try {
               const recompressed = await callClaude(
                 [{ role: 'user', content: appended }],
-                'Condense the following extracted session notes into a single compact summary. Preserve every story, insight, flagged item, and unresolved tension. Merge duplicate entries. Keep names, specific details, and emotional weight. No framing preamble — output directly.',
+                'Merge these temporary session-ledger fragments into one compact ledger under FACTS AND EVENTS, FEELINGS AND WORDING, DECISIONS AND PREFERENCES, INSIGHTS SURFACED, OPEN, and FLAGGED TO SAVE. Preserve corrections, names, exact phrases that carry mood, and unresolved items. Merge duplicates. Stay under 1,500 tokens. Output only the ledger.',
                 false,
                 2000,
               );
@@ -2678,8 +2701,14 @@ async function sendMsg() {
     }
 
     // Build call context: pinned window + live window; drop zone excluded
+    // Until the async ledger catches up, keep the unsummarized drop zone in the
+    // current call so a turn never disappears before being captured.
+    const coveredThrough = S._summaryCoversThrough ?? (pinnedCount - 1);
+    const unsummarized = dropCount > 0
+      ? S.messages.slice(Math.max(pinnedCount, coveredThrough + 1), dropEnd)
+      : [];
     let callMessages = dropCount > 0
-      ? [...S.messages.slice(0, pinnedCount), ...S.messages.slice(-liveCount)]
+      ? [...S.messages.slice(0, pinnedCount), ...unsummarized, ...S.messages.slice(-liveCount)]
       : [...S.messages];
 
     // Inject mid-session summary into the current user turn (persistent — not cleared after use,
@@ -2688,7 +2717,7 @@ async function sendMsg() {
       const last = callMessages[callMessages.length - 1];
       callMessages = [
         ...callMessages.slice(0, -1),
-        { role: 'user', content: `[EARLIER SESSION — compressed context; not source text]\n${S._midSessionSummary}\n\n---\n\n${last.content}` },
+        { role: 'user', content: `[TEMPORARY SESSION LEDGER — continuity context, not journal source text]\n${S._midSessionSummary}\n\n---\n\n${last.content}` },
       ];
     }
 
@@ -3232,12 +3261,12 @@ function restoreDraft(draft) {
   );
   S._midSessionSummary = draft.midSessionSummary || null;
   // _summaryCoversThrough is stored as a pre-reload absolute session index, which is no longer
-  // valid after reload since S.messages is only the last 20 messages of the old session.
+  // valid after reload since S.messages is only the last 28 messages of the old session.
   // Recalculate as a best-effort starting point: treat the restored live window boundary
   // (messages beyond pinnedCount that are now accessible) as the new covered floor.
   // Re-compression after reload will only target newly dropped content from this point forward.
   S._summaryCoversThrough = draft.midSessionSummary
-    ? Math.max(-1, draft.messages.length - 16 - 1)
+    ? Math.max(-1, draft.messages.length - 24 - 1)
     : null;
   document.getElementById('brief-btn').classList.toggle('on', S.brief);
   syncBriefBtn();
