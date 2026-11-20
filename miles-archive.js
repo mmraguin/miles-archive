@@ -2934,16 +2934,15 @@ function compressEntry(content) {
     const end = content.indexOf('\n---', 3);
     if (end !== -1) parts.push(content.slice(0, end + 4));
   }
-  const summary = extractMarkdownSection(content, 'Summary');
-  if (summary) {
-    parts.push('## Summary\n' + summary.slice(0, 1600));
+  const narrative = extractMarkdownSection(content, 'Narrative');
+  if (narrative) {
+    const paraEnd = narrative.indexOf('\n\n');
+    const para = paraEnd !== -1 ? narrative.slice(0, paraEnd) : narrative.slice(0, 400);
+    if (para) parts.push('## Narrative\n' + para);
   } else {
-    const narrative = extractMarkdownSection(content, 'Narrative');
-    if (narrative) {
-      const paraEnd = narrative.indexOf('\n\n');
-      const para = paraEnd !== -1 ? narrative.slice(0, paraEnd) : narrative.slice(0, 400);
-      if (para) parts.push('## Narrative\n' + para);
-    }
+    // Earlier schema-v3 entries use ## Summary
+    const summary = extractMarkdownSection(content, 'Summary');
+    if (summary) parts.push('## Summary\n' + summary.slice(0, 1600));
   }
   return parts.join('\n\n') || content.slice(0, 500);
 }

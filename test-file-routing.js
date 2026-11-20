@@ -134,6 +134,35 @@ AI-generated text that must never be trusted as source.`;
   assert.equal(evaluate(`shouldIncludeVerbatim('4, 0, 2, 3, 3')`), false);
   assert.equal(evaluate(`shouldIncludeVerbatim('Feeling normal')`), true);
 
+  // Current schema-v3 shape: Narrative replaces Summary; compressEntry prefers it.
+  const narrativeEntry = `---
+schema_version: 3
+kind: daily
+date: 2026-10-12
+---
+
+## Health
+Stable.
+
+## Narrative
+A cohesive account of the day.
+
+## Verbatim
+AI-generated text that must never be trusted as source.`;
+  evaluate(`
+    S.sessionDate = '2026-10-12';
+    S.existingEntry = null;
+    S.verbatimInputs = [${JSON.stringify(rawFirst)}];
+    S._verbatimCommittedCount = 0;
+  `);
+  const finalizedNarrative = evaluate(`finalizeDailyEntry(${JSON.stringify(narrativeEntry)})`);
+  assert.match(finalizedNarrative, /## Narrative\nA cohesive account of the day\./);
+  assert.ok(!finalizedNarrative.includes('AI-generated text that must never be trusted as source.'));
+  assert.equal(occurrences(finalizedNarrative, rawFirst), 1);
+  const bothSections = `---\ndate: 2026-10-12\n---\n\n## Summary\n- old bullet\n\n## Narrative\nNew narrative.`;
+  const compressedBoth = evaluate(`compressEntry(${JSON.stringify(bothSections)})`);
+  assert.ok(compressedBoth.includes('New narrative.') && !compressedBoth.includes('old bullet'));
+
   const legacyEntry = `---
 date: 2026-10-12
 ---
