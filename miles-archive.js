@@ -3663,7 +3663,9 @@ if (document.getElementById('app')) {
     function onViewportChange() {
       const vv  = window.visualViewport;
       const app = document.getElementById('app');
-      if (isIOS && typing()) {
+      // Only treat it as a keyboard when the visual viewport is clearly shorter than the layout viewport
+      const kbUp = (window.innerHeight - vv.height) > 120;
+      if (isIOS && typing() && kbUp) {
         app.style.height   = vv.height + 'px';
         app.style.position = 'fixed';
         app.style.top      = vv.offsetTop + 'px';
