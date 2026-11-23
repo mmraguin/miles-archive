@@ -3653,32 +3653,45 @@ if (document.getElementById('app')) {
   (function() {
     if (!window.visualViewport) return;
 
+    const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) ||
+                  (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.userAgent));
+    const typing = () => /^(TEXTAREA|INPUT)$/.test((document.activeElement || {}).tagName || '');
+
+    // While a field is focused the keyboard is up: size #app to the visual viewport so
+    // the composer sits above the keyboard. Otherwise clear the overrides and let CSS
+    // fill the screen, so stale values can't leave the top cut off or a blank strip.
     function onViewportChange() {
-      const vv    = window.visualViewport;
-      const app   = document.getElementById('app');
-      const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) ||
-                    (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.userAgent));
-      // Only override layout while the keyboard is open. Otherwise let CSS (100dvh)
-      // size the app, so a stale offsetTop/height can't leave the top cut off
-      // and a blank strip at the bottom.
-      const keyboardOpen = window.innerHeight - vv.height > 100;
-      if (isIOS && keyboardOpen) {
+      const vv  = window.visualViewport;
+      const app = document.getElementById('app');
+      if (isIOS && typing()) {
         app.style.height   = vv.height + 'px';
         app.style.position = 'fixed';
         app.style.top      = vv.offsetTop + 'px';
         app.style.left     = vv.offsetLeft + 'px';
         app.style.width    = vv.width + 'px';
-      } else {
+      } else if (isIOS) {
         app.style.height = app.style.position = app.style.top =
           app.style.left = app.style.width = '';
-        if (isIOS && window.scrollY) window.scrollTo(0, 0);
+        if (window.scrollY) window.scrollTo(0, 0);
+      } else {
+        app.style.height = vv.height + 'px';
       }
       setTimeout(() => {
         const chat = document.getElementById('chat');
         if (chat) chat.scrollTop = chat.scrollHeight;
       }, 100);
+      if (/[?&]debug=1/.test(location.search)) {
+        let d = document.getElementById('vv-debug');
+        if (!d) { d = document.createElement('pre'); d.id = 'vv-debug';
+          d.style.cssText = 'position:fixed;top:60px;left:6px;z-index:9999;margin:0;padding:6px;font:10px/1.3 monospace;color:#0f0;background:rgba(0,0,0,.8);pointer-events:none';
+          document.body.appendChild(d); }
+        const r = app.getBoundingClientRect();
+        d.textContent = `inner ${innerWidth}x${innerHeight}\nvv ${Math.round(vv.width)}x${Math.round(vv.height)} top ${Math.round(vv.offsetTop)}\nscreen ${screen.width}x${screen.height}\napp top ${Math.round(r.top)} h ${Math.round(r.height)}\nscrollY ${scrollY} typing ${typing()}`;
+      }
     }
 
+    document.addEventListener('focusin',  () => setTimeout(onViewportChange, 50));
+    document.addEventListener('focusout', () => setTimeout(onViewportChange, 50));
     window.visualViewport.addEventListener('resize', onViewportChange);
     window.visualViewport.addEventListener('scroll', onViewportChange);
   })();

@@ -564,6 +564,11 @@ html, body {
 #dash-header .nav-more { width: auto; height: auto; border-radius: 0; font-family: 'Space Mono', monospace; font-size: 9px; letter-spacing: 3px; color: var(--text-3); }
 
 
+/* Touch devices: pin the app to the screen instead of trusting 100dvh, which comes up short in iOS standalone mode */
+@media (hover: none) and (pointer: coarse) {
+  #app { position: fixed; inset: 0; height: auto; margin: 0 auto; }
+}
+
 /* ── Dashboard ── */
 #dash-app {
   display: flex;
