@@ -20,6 +20,8 @@ function credsReady() {
 // - knowledge: curated interpretation with explicit merge rules
 const FILES = Object.freeze({
   daily:         { path: ({ date }) => `journal/daily/${date.slice(0, 4)}/${date}.md`, lifecycle: 'log',        required: false },
+  deletedDaily:  { path: ({ date }) => `journal/deleted/${date.slice(0, 4)}/${date}.md`, lifecycle: 'log',        required: false },
+  dailyDir:      { path: ({ year }) => `journal/daily/${year}`,                    lifecycle: 'log',        required: false },
   state:         { path: 'notes/state-of-miles.md',                                      lifecycle: 'projection', required: true  },
   goalsSummary:  { path: 'notes/goals-summary.md',                                       lifecycle: 'projection', required: true  },
   patterns:      { path: 'notes/patterns.md',                                            lifecycle: 'knowledge',  required: true  },
@@ -1371,7 +1373,7 @@ async function initReviewMode() {
   setStat('thinking', 'loading review context…');
   S.thinking = true;
   document.getElementById('send-btn').disabled = true;
-  document.getElementById('chat').innerHTML = '';
+  resetChat();
   showDots();
 
   try {
@@ -1464,8 +1466,27 @@ function loadDraft() {
 
 // ── UI helpers ────────────────────────────────────────────────────────────────
 function setStat(state, txt) {
+  // "ready — 2026-11-23" → status stays under the name, the date goes to the chat's day separator
+  const m = /^(.*?) — (\d{4}-\d{2}-\d{2})$/.exec(txt || '');
   document.getElementById('dot').className = state || '';
-  document.getElementById('stat-txt').textContent = txt;
+  document.getElementById('stat-txt').textContent = m ? m[1] : txt;
+  if (m) ensureDaySep(m[2]);
+}
+
+function fmtLongDate(dateStr) {
+  const [y, mo, d] = dateStr.split('-').map(Number);
+  return new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })
+    .format(new Date(Date.UTC(y, mo - 1, d)));
+}
+
+// Centered date at the top of the conversation, above the first message
+function ensureDaySep(dateStr = S.sessionDate) {
+  const chat = document.getElementById('chat');
+  if (!chat || !dateStr) return;
+  let el = document.getElementById('day-sep');
+  if (!el) { el = document.createElement('div'); el.id = 'day-sep'; el.className = 'day-sep'; }
+  el.textContent = fmtLongDate(dateStr);
+  if (chat.firstChild !== el) chat.insertBefore(el, chat.firstChild);
 }
 
 function hideEmptyState() {
@@ -1482,44 +1503,57 @@ function addSys(txt) {
   c.scrollTop = c.scrollHeight;
 }
 
-function addMsg(role, txt) {
+const ICON_COPY  = '<svg class="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M5 15V6.5A2.5 2.5 0 0 1 7.5 4H15"/></svg>';
+const ICON_CHECK = '<svg class="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+
+function fmtMsgTime(ms) {
+  return new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Manila' }).format(new Date(ms));
+}
+
+function addMsg(role, txt, tsMs = Date.now()) {
   hideEmptyState();
   const c = document.getElementById('chat');
   const w = document.createElement('div'); w.className = `msg ${role}`;
   const b = document.createElement('div'); b.className = 'bub';
+  if (tsMs) {
+    const t = document.createElement('span');
+    t.className = 'ts'; t.textContent = fmtMsgTime(tsMs); t.setAttribute('aria-hidden', 'true');
+    b.appendChild(t);
+  }
+  const body = document.createTextNode(txt);
   if (role === 'assistant') {
-    const m = txt.match(/^(.{20,180}?[.!?])\s+([\s\S]+)$/);
-    if (m) {
-      const lede = document.createElement('span');
-      lede.className = 'lede';
-      lede.textContent = m[1];
-      b.appendChild(lede);
-      b.appendChild(document.createTextNode(m[2]));
-    } else {
-      b.textContent = txt;
-    }
-    w.appendChild(b);
-    const actions = document.createElement('div');
-    actions.className = 'msg-actions';
+    b.insertBefore(body, b.firstChild);
+    const row = document.createElement('div'); row.className = 'row';
+    row.appendChild(b);
     const copyBtn = document.createElement('button');
     copyBtn.className = 'copy-btn';
-    copyBtn.textContent = 'copy';
-    copyBtn.addEventListener('click', () => {
-      navigator.clipboard.writeText(txt).then(() => {
-        copyBtn.textContent = 'copied';
-        copyBtn.classList.add('copied');
-        setTimeout(() => { copyBtn.textContent = 'copy'; copyBtn.classList.remove('copied'); }, 1500);
-      }).catch(() => {});
-    });
-    actions.appendChild(copyBtn);
-    w.appendChild(actions);
+    copyBtn.setAttribute('aria-label', 'Copy message');
+    copyBtn.innerHTML = ICON_COPY + ICON_CHECK;
+    copyBtn.addEventListener('click', e => { e.stopPropagation(); copyMsg(txt, copyBtn); });
+    row.appendChild(copyBtn);
+    w.appendChild(row);
+    w._copy = () => copyMsg(txt, copyBtn);
   } else {
-    b.textContent = txt;
+    b.insertBefore(body, b.firstChild);
     w.appendChild(b);
   }
   c.appendChild(w);
   c.scrollTop = c.scrollHeight;
   return b;
+}
+
+function copyMsg(txt, btn) {
+  const done = () => {
+    btn.classList.add('copied');
+    if (navigator.vibrate) { try { navigator.vibrate(8); } catch(e) {} }
+    setTimeout(() => btn.classList.remove('copied'), 1400);
+  };
+  (navigator.clipboard?.writeText(txt) || Promise.reject()).then(done).catch(() => {
+    try {
+      const ta = document.createElement('textarea'); ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); done();
+    } catch(e) {}
+  });
 }
 
 function showDots() {
@@ -1546,10 +1580,200 @@ function syncFilePathLabels() {
   });
 }
 
+// ── Aside UI: bars-as-bubbles, menu, gestures ────────────────────────────────
+// Save/update bars live in #bar-holder. When one is shown (class "show") it moves
+// into the chat flow and renders as an AI-style bubble. Handlers/IDs are untouched.
+function resetChat(html = '') {
+  const chat = document.getElementById('chat');
+  const holder = document.getElementById('bar-holder');
+  const shown = [];
+  document.querySelectorAll('.bar').forEach(bar => {
+    if (bar.classList.contains('show')) shown.push(bar);
+    holder?.appendChild(bar);
+  });
+  chat.innerHTML = html;
+  document.getElementById('app')?.classList.remove('hdr-collapsed');
+  ensureDaySep();
+  shown.forEach(bar => chat.appendChild(bar));
+}
+
+function initBarBubbles() {
+  const chat = document.getElementById('chat');
+  const holder = document.getElementById('bar-holder');
+  if (!chat || !holder) return;
+  const obs = new MutationObserver(muts => {
+    muts.forEach(m => {
+      const bar = m.target;
+      if (bar.classList.contains('show') && bar.parentNode !== chat) {
+        chat.appendChild(bar);
+        chat.scrollTop = chat.scrollHeight;
+      } else if (bar.classList.contains('show')) {
+        chat.scrollTop = chat.scrollHeight;
+      }
+    });
+  });
+  document.querySelectorAll('.bar').forEach(bar => {
+    holder.appendChild(bar);
+    obs.observe(bar, { attributes: true, attributeFilter: ['class'] });
+  });
+}
+
+// Menu
+function toggleMenu(e) {
+  e?.stopPropagation();
+  const pop = document.getElementById('menu-pop');
+  const open = !pop.classList.contains('show');
+  pop.classList.toggle('show', open);
+  document.getElementById('menu-scrim').classList.toggle('show', open);
+  document.getElementById('menu-btn').setAttribute('aria-expanded', String(open));
+}
+function closeMenu() {
+  document.getElementById('menu-pop')?.classList.remove('show');
+  document.getElementById('menu-scrim')?.classList.remove('show');
+  document.getElementById('menu-btn')?.setAttribute('aria-expanded', 'false');
+}
+function menuGo(dest) {
+  closeMenu();
+  if (dest === 'settings') openMore();
+  else if (dest === 'insights') window.location.href = 'insights.html';
+  else if (dest === 'entries') window.location.href = 'entries.html';
+}
+
+// Gestures: swipe-for-timestamps, tap-to-select, long-press copy, header collapse
+function initChatGestures() {
+  const chat = document.getElementById('chat');
+  const app  = document.getElementById('app');
+  if (!chat || !app) return;
+
+  let sx = 0, sy = 0, axis = null, down = false, dx = 0, pressTimer = null, pressMsg = null;
+  let userScroll = false, lastTop = 0, accum = 0;
+  const MAX = 64;
+
+  function setProgress(p, dir) {
+    chat.style.setProperty('--ts-p', String(p));
+    const shift = Math.round(p * 14) * (dir < 0 ? -1 : 1);
+    chat.querySelectorAll(dir < 0 ? '.msg.user .bub' : '.msg.assistant .bub').forEach(b => { b.style.transform = `translateX(${shift}px)`; });
+  }
+  function clearSelection() { chat.querySelectorAll('.msg.selected').forEach(m => m.classList.remove('selected')); }
+  function release() {
+    chat.classList.remove('dragging');
+    chat.querySelectorAll('.bub').forEach(b => { b.style.transform = ''; });
+    chat.style.setProperty('--ts-p', '0');
+  }
+
+  chat.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    down = true; sx = e.clientX; sy = e.clientY; axis = null; dx = 0; userScroll = true;
+    pressMsg = e.target.closest('.msg.assistant');
+    clearTimeout(pressTimer);
+    if (pressMsg && pressMsg._copy) {
+      pressTimer = setTimeout(() => {
+        if (axis === null) { pressMsg._copy(); pressMsg.classList.add('selected'); }
+      }, 520);
+    }
+  });
+
+  chat.addEventListener('pointermove', e => {
+    if (!down || e.pointerType === 'mouse') return;
+    const mx = e.clientX - sx, my = e.clientY - sy;
+    if (axis === null && (Math.abs(mx) > 8 || Math.abs(my) > 8)) {
+      axis = Math.abs(mx) > Math.abs(my) * 1.2 ? 'x' : 'y';
+      clearTimeout(pressTimer);
+      if (axis === 'x') chat.classList.add('dragging');
+    }
+    if (axis === 'x') {
+      dx = mx;
+      const dir = dx < 0 ? -1 : 1;
+      const p = Math.min(1, Math.abs(dx) / MAX);
+      // reset the other side when direction flips
+      chat.querySelectorAll('.bub').forEach(b => { b.style.transform = ''; });
+      setProgress(p, dir);
+      chat.dataset.dir = String(dir);
+      // swipe-left reveals user times, swipe-right reveals AI times
+      chat.classList.toggle('show-user', dir < 0);
+      chat.classList.toggle('show-ai', dir > 0);
+    }
+  });
+
+  function end(e) {
+    if (!down) return;
+    down = false; clearTimeout(pressTimer);
+    if (axis === 'x') { release(); return; }
+    if (axis === null) {
+      // a tap
+      const msg = e.target.closest?.('.msg.assistant');
+      if (msg && msg._copy && !e.target.closest('.copy-btn')) {
+        const was = msg.classList.contains('selected');
+        clearSelection();
+        if (!was) msg.classList.add('selected');
+      } else if (!e.target.closest?.('.copy-btn')) {
+        clearSelection();
+      }
+    }
+  }
+  chat.addEventListener('pointerup', end);
+  chat.addEventListener('pointercancel', e => { if (axis === 'x') release(); down = false; clearTimeout(pressTimer); });
+  chat.addEventListener('wheel', () => { userScroll = true; }, { passive: true });
+  chat.addEventListener('touchstart', () => { userScroll = true; }, { passive: true });
+
+  // Header collapse: scrolling forward through messages hides it, scrolling back restores it.
+  chat.addEventListener('scroll', () => {
+    const top = chat.scrollTop;
+    const delta = top - lastTop;
+    lastTop = top;
+    if (!userScroll) return;
+    if (top <= 4) { app.classList.remove('hdr-collapsed'); accum = 0; return; }
+    if (Math.sign(delta) !== Math.sign(accum)) accum = 0;
+    accum += delta;
+    if (accum > 36 && chat.scrollHeight - chat.clientHeight > 60) app.classList.add('hdr-collapsed');
+    else if (accum < -24) app.classList.remove('hdr-collapsed');
+  }, { passive: true });
+  ['pointerup', 'touchend'].forEach(ev => chat.addEventListener(ev, () => { setTimeout(() => { userScroll = false; }, 400); }));
+}
+
+// Dictation (only where the browser offers speech recognition)
+let _rec = null;
+function initDictation() {
+  const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const btn = document.getElementById('mic-btn');
+  if (!Rec || !btn) return;
+  btn.classList.add('avail');
+}
+function toggleDictation() {
+  const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const btn = document.getElementById('mic-btn');
+  const inp = document.getElementById('inp');
+  if (!Rec) return;
+  if (_rec) { _rec.stop(); return; }
+  const base = inp.value ? inp.value.replace(/\s*$/, ' ') : '';
+  _rec = new Rec();
+  _rec.interimResults = true; _rec.continuous = true; _rec.lang = 'en-US';
+  _rec.onresult = ev => {
+    let t = '';
+    for (let i = 0; i < ev.results.length; i++) t += ev.results[i][0].transcript;
+    inp.value = base + t; rs(inp);
+  };
+  _rec.onend = () => { _rec = null; btn.classList.remove('on'); };
+  _rec.onerror = () => { _rec = null; btn.classList.remove('on'); };
+  btn.classList.add('on');
+  try { _rec.start(); } catch(e) { _rec = null; btn.classList.remove('on'); }
+}
+
 // Focus textarea when tapping anywhere in input container
 // Blur (dismiss keyboard) when tapping the chat area
 document.addEventListener('DOMContentLoaded', () => {
   syncFilePathLabels();
+  initBarBubbles();
+  initChatGestures();
+  initDictation();
+  // Entries → "Continue in Chat" for a past day: pre-fill Fetch so the entry can be loaded into context
+  try {
+    const p = sessionStorage.getItem('ar_fetch');
+    if (p && document.getElementById('fetch-inp')) {
+      sessionStorage.removeItem('ar_fetch');
+      setTimeout(() => { openFetch(); document.getElementById('fetch-inp').value = p; doFetch(); }, 900);
+    }
+  } catch(e) {}
   document.getElementById('input-inner')?.addEventListener('click', () => {
     document.getElementById('inp').focus();
   });
@@ -1845,6 +2069,35 @@ async function githubPut(path, content, commitMessage, expectedSha) {
   const newSha = data.content?.sha || null;
   rememberFileVersion(path, newSha);
   return { sha: newSha };
+}
+
+// Removes a file. expectedSha must be the version the caller last read; GitHub rejects the delete if it changed.
+async function githubDelete(path, commitMessage, expectedSha) {
+  if (!expectedSha) throw new Error('github_untracked');
+  let r;
+  try {
+    r = await fetch(githubContentsUrl(path), {
+      method: 'DELETE',
+      headers: {
+        'Authorization': `Bearer ${CREDS.githubToken}`,
+        'Accept': 'application/vnd.github.v3+json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ message: commitMessage, sha: expectedSha }),
+    });
+  } catch(err) {
+    throw new Error('github_network');
+  }
+  if (!r.ok) {
+    if (r.status === 401) throw new Error('github_401');
+    if (r.status === 403) throw new Error('github_403');
+    if (r.status === 409) throw new Error('github_409');
+    if (r.status === 422) throw new Error('github_422');
+    if (r.status === 429) throw new Error('github_429');
+    const e = await r.json().catch(() => ({}));
+    throw new Error(e.message || `GitHub error ${r.status}`);
+  }
+  return true;
 }
 
 function saveTrackedFile(key, content, commitMessage, params = {}) {
@@ -2176,7 +2429,7 @@ function updatePendingBadge() {
   const badge = document.getElementById('pending-badge');
   if (!badge) return;
   if (count > 0) {
-    badge.textContent = `${count} unsaved`;
+    badge.textContent = String(count);
     badge.classList.add('show');
   } else {
     badge.classList.remove('show');
@@ -2184,7 +2437,7 @@ function updatePendingBadge() {
   }
 }
 
-// Re-surfaces the first retained note bar on badge click.
+// Re-surfaces every retained note as a chat bubble when the badge is tapped.
 function openPendingQueue() {
   const items = [
     [S.pendingPatterns,     showPatBar],
@@ -2197,7 +2450,7 @@ function openPendingQueue() {
     [S.pendingReflections,  showReflectionsBar],
   ];
   for (const [content, fn] of items) {
-    if (content) { fn(content); return; }
+    if (content) fn(content);
   }
 }
 
@@ -2876,7 +3129,7 @@ function _clearAndStart() {
   if (ri) ri.classList.remove('on');
   document.getElementById('review-bar').classList.remove('show');
   document.getElementById('review-st').className = '';
-  document.getElementById('chat').innerHTML = '<div id="chat-empty"><span id="chat-empty-day"></span></div>';
+  resetChat('<div id="chat-empty"><span id="chat-empty-day"></span></div>');
   document.getElementById('save-bar').classList.remove('show');
   document.getElementById('save-st').className = '';
   document.getElementById('save-go').disabled = false;
@@ -2901,6 +3154,7 @@ function _initSessionMeta() {
   document.getElementById('wm-date').textContent = fmtDisplayDate(S.sessionDate);
   const emptyDay = document.getElementById('chat-empty-day');
   if (emptyDay) emptyDay.textContent = S.sessionDow;
+  ensureDaySep(S.sessionDate);
 }
 
 // ── Generic GitHub file fetcher ───────────────────────────────────────────────
@@ -3270,7 +3524,7 @@ function restoreDraft(draft) {
   document.getElementById('brief-btn').classList.toggle('on', S.brief);
   syncBriefBtn();
   document.getElementById('wm-date').textContent = fmtDisplayDate(S.sessionDate);
-  document.getElementById('chat').innerHTML = '';
+  resetChat();
 
   // Show only last 3 exchanges for clean restore, collapse earlier
   const allMsgs = S.messages.filter(m =>
@@ -3287,14 +3541,14 @@ function restoreDraft(draft) {
 
   recent.forEach(m => {
     if (m.role === 'user') {
-      addMsg('user', m.content);
+      addMsg('user', m.content, null);
     } else if (m.role === 'assistant') {
       const markerRe = /<<<(ENTRY_START|REVIEW_START|PATTERNS_START|CHAT_INSIGHTS_START|LESSONS_START|GOALS_SUMMARY_START|PEOPLE_START|PEOPLE_NOTES_START|EVOLUTION_START|REFLECTIONS_START)>>>/;
       const markerIdx = m.content.search(markerRe);
       const disp = markerIdx !== -1
         ? (m.content.slice(0, markerIdx).trim() || 'Content was ready.')
         : m.content;
-      addMsg('assistant', disp);
+      addMsg('assistant', disp, null);
     }
   });
 
@@ -3382,7 +3636,7 @@ function saveCfg() {
     closeCfg();
     // If no session running yet, start one now
     if (S.messages.length === 0) {
-      document.getElementById('chat').innerHTML = '';
+      resetChat();
       startSess();
     }
   }, 800);

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
+<title>Archive — Insights</title>
+<link rel="stylesheet" href="miles-archive.css?v=6">
+</head>
+<body>
+<div id="page" class="page">
+  <section class="screen" id="ins-screen">
+    <header class="page-head">
+      <h1 class="page-title">Insights</h1>
+      <div class="pop-wrap">
+        <button class="icon-btn" id="menu-btn" aria-label="Insights menu" aria-haspopup="true" aria-expanded="false"></button>
+        <div class="pop" id="pg-pop" role="menu"></div>
+      </div>
+    </header>
+
+    <div class="ins-controls">
+      <div class="seg" id="period" role="tablist" aria-label="Period">
+        <button role="tab" data-p="week">This Week</button>
+        <button role="tab" data-p="month">This Month</button>
+        <button role="tab" data-p="all">All Time</button>
+      </div>
+      <div class="pills" id="section" role="tablist" aria-label="Section">
+        <button class="pill" role="tab" data-s="overview">Overview</button>
+        <button class="pill" role="tab" data-s="physical">Physical</button>
+        <button class="pill" role="tab" data-s="mental">Mental</button>
+        <button class="pill" role="tab" data-s="health">Health</button>
+      </div>
+    </div>
+
+    <div id="ins-body" class="ins-body"></div>
+  </section>
+</div>
+<script src="miles-archive.js?v=9"></script>
+<script src="aside-data.js?v=1"></script>
+<script src="insights.js?v=1"></script>
+</body>
+</html>

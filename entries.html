@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
+<title>Archive — Entries</title>
+<link rel="stylesheet" href="miles-archive.css?v=6">
+</head>
+<body>
+<div id="page" class="page">
+
+  <!-- List screen -->
+  <section id="list-screen" class="screen">
+    <header class="page-head">
+      <h1 class="page-title">Entries</h1>
+      <div class="pop-wrap">
+        <button class="icon-btn" id="menu-btn" aria-label="Entries menu" aria-haspopup="true" aria-expanded="false"></button>
+        <div class="pop" id="pg-pop" role="menu"></div>
+      </div>
+    </header>
+
+    <div id="cal" class="cal" aria-label="Calendar">
+      <div class="cal-top">
+        <button class="cal-nav" id="cal-prev" aria-label="Previous week">‹</button>
+        <button class="cal-month" id="cal-month" aria-label="Jump to today"></button>
+        <button class="cal-nav" id="cal-next" aria-label="Next week">›</button>
+      </div>
+      <div class="cal-dow" aria-hidden="true"><span>S</span><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span></div>
+      <div class="cal-days" id="cal-days"></div>
+    </div>
+
+    <div id="tools" class="tools" hidden>
+      <div class="search-field">
+        <input id="q" type="search" placeholder="Search entries" aria-label="Search entries" autocomplete="off">
+        <button id="q-clear" class="icon-btn small" aria-label="Clear search" hidden>×</button>
+      </div>
+      <div class="chips" id="filters">
+        <button class="chip" data-f="ratings" aria-pressed="false">With ratings</button>
+        <button class="chip" data-f="flagged" aria-pressed="false">Flagged</button>
+      </div>
+      <div class="tools-note" id="tools-note"></div>
+    </div>
+
+    <div id="timeline" class="timeline" role="list"></div>
+  </section>
+
+  <!-- Detail screen -->
+  <section id="detail-screen" class="screen" hidden>
+    <header class="page-head detail-head">
+      <button class="icon-btn" id="back-btn" aria-label="Back to entries">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
+      </button>
+      <div class="pop-wrap">
+        <button class="icon-btn" id="d-menu-btn" aria-label="Entry actions" aria-haspopup="true" aria-expanded="false"></button>
+        <div class="pop" id="d-menu-pop" role="menu"></div>
+      </div>
+    </header>
+    <article id="detail" class="detail"></article>
+  </section>
+
+</div>
+<script src="miles-archive.js?v=9"></script>
+<script src="aside-data.js?v=1"></script>
+<script src="entries.js?v=1"></script>
+</body>
+</html>

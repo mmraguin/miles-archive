@@ -4,28 +4,44 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
 <title>Archive</title>
-<link rel="stylesheet" href="miles-archive.css?v=3">
+<link rel="stylesheet" href="miles-archive.css?v=6">
 </head>
 <body>
-<div class="constellation" id="stars"></div>
 <div id="app">
 
-  <div id="header">
-    <div id="wordmark">
-      <div id="wm-main">Archive</div>
-      <div id="wm-date"></div>
+  <div id="top"><div class="top-inner">
+    <div id="header">
+      <div id="wordmark">
+        <div class="brand-mark" aria-hidden="true"></div>
+        <div class="wm-text">
+          <div id="wm-main">Archive</div>
+          <div id="wm-sub"><span id="dot"></span><span id="stat-txt">starting…</span></div>
+          <div id="wm-date"></div>
+        </div>
+      </div>
+      <div id="nav">
+        <span id="review-ind" class="nav-review-ind">review</span>
+        <button class="nav-more" id="menu-btn" onclick="toggleMenu(event)" aria-label="Menu" aria-haspopup="true" aria-expanded="false">
+          <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5.5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18.5" cy="12" r="1.7"/></svg>
+          <span id="pending-badge" onclick="event.stopPropagation(); closeMenu(); openPendingQueue()" role="button" aria-label="Unsaved updates"></span>
+        </button>
+      </div>
     </div>
-    <div id="nav">
-      <span id="review-ind" class="nav-review-ind">review</span>
-      <span id="pending-badge" onclick="openPendingQueue()"></span>
-      <a class="nav-dash" href="dashboard.html">dash</a>
-      <button class="nav-more" onclick="openMore()" aria-label="More">···</button>
-    </div>
-  </div>
-
-  <div id="status">
-    <div id="dot"></div>
-    <span id="stat-txt">starting…</span>
+  </div></div>
+  <div id="menu-scrim" onclick="closeMenu()"></div>
+  <div id="menu-pop" role="menu">
+    <button class="menu-item" role="menuitem" onclick="menuGo('entries')">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H11v15H5.5A1.5 1.5 0 0 0 4 20.5z"/><path d="M20 5.5A1.5 1.5 0 0 0 18.5 4H13v15h5.5a1.5 1.5 0 0 1 1.5 1.5z"/></svg>
+      Entries
+    </button>
+    <button class="menu-item" role="menuitem" onclick="menuGo('insights')">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 20V11M12 20V5M19 20v-6"/></svg>
+      Insights
+    </button>
+    <button class="menu-item" role="menuitem" onclick="menuGo('settings')">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      Settings
+    </button>
   </div>
 
   <div class="rule" id="main-rule"></div>
@@ -33,7 +49,7 @@
     <div id="chat-empty"><span id="chat-empty-day"></span></div>
   </div>
 
-  <div id="pat-bar">
+  <div id="pat-bar" class="bar">
     <div id="pat-top">
       <span id="pat-lbl">Patterns update</span>
       <span id="pat-path" data-file-key="patterns"></span>
@@ -46,7 +62,7 @@
     </div>
   </div>
 
-  <div id="goals-summary-bar">
+  <div id="goals-summary-bar" class="bar">
     <div id="goals-summary-top">
       <span id="goals-summary-lbl">Goals summary update</span>
       <span id="goals-summary-path" data-file-key="goalsSummary"></span>
@@ -59,7 +75,7 @@
     </div>
   </div>
 
-  <div id="insights-bar">
+  <div id="insights-bar" class="bar">
     <div id="insights-top">
       <span id="insights-lbl">Chat insights update</span>
       <span id="insights-path" data-file-key="chatInsights"></span>
@@ -72,7 +88,7 @@
     </div>
   </div>
 
-  <div id="lessons-bar">
+  <div id="lessons-bar" class="bar">
     <div id="lessons-top">
       <span id="lessons-lbl">Lessons update</span>
       <span id="lessons-path" data-file-key="lessons"></span>
@@ -85,7 +101,7 @@
     </div>
   </div>
 
-  <div id="state-bar">
+  <div id="state-bar" class="bar">
     <div id="state-top">
       <span id="state-lbl">State doc update</span>
       <span id="state-path" data-file-key="state"></span>
@@ -97,7 +113,7 @@
     </div>
   </div>
 
-  <div id="people-bar">
+  <div id="people-bar" class="bar">
     <div id="people-top">
       <span id="people-lbl">People profile update</span>
       <span id="people-path" data-file-key="peopleProfile"></span>
@@ -110,7 +126,7 @@
     </div>
   </div>
 
-  <div id="people-notes-bar">
+  <div id="people-notes-bar" class="bar">
     <div id="people-notes-top">
       <span id="people-notes-lbl">People notes update</span>
       <span id="people-notes-path" data-file-key="peopleNotes"></span>
@@ -123,7 +139,7 @@
     </div>
   </div>
 
-  <div id="evo-bar">
+  <div id="evo-bar" class="bar">
     <div id="evo-top">
       <span id="evo-lbl">Evolution entry</span>
       <span id="evo-path" data-file-key="evolution"></span>
@@ -136,7 +152,7 @@
     </div>
   </div>
 
-  <div id="reflections-bar">
+  <div id="reflections-bar" class="bar">
     <div id="reflections-top">
       <span id="reflections-lbl">Reflections update</span>
       <span id="reflections-path" data-file-key="reflections"></span>
@@ -149,7 +165,7 @@
     </div>
   </div>
 
-  <div id="review-bar">
+  <div id="review-bar" class="bar">
     <div id="review-top">
       <span id="review-lbl">Review ready</span>
       <span id="review-path" data-file-key="reviewLog"></span>
@@ -162,7 +178,7 @@
   </div>
 
 
-  <div id="save-bar">
+  <div id="save-bar" class="bar">
     <div id="save-top">
       <span id="save-lbl">Entry ready</span>
       <span id="save-path"></span>
@@ -174,13 +190,23 @@
     </div>
   </div>
 
+  <div id="bar-holder"></div>
+
   <div id="input-wrap">
-    <div id="input-inner">
-      <textarea id="inp" placeholder="write here…" rows="1"
-        onkeydown="hk(event)" oninput="rs(this)"></textarea>
+    <div id="composer">
+      <button id="plus-btn" onclick="openFetch()" aria-label="Attach a file from your journal">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+      <div id="input-inner">
+        <textarea id="inp" placeholder="Message your journal" rows="1" aria-label="Message your journal"
+          onkeydown="hk(event)" oninput="rs(this)"></textarea>
+        <button id="mic-btn" onclick="toggleDictation()" aria-label="Dictate">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+        </button>
+      </div>
       <button id="send-btn" onclick="sendMsg()" aria-label="Send">
-        <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <path d="M5 12H19M19 12L13 6M19 12L13 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+          <path d="M5 12H19M19 12L13 6M19 12L13 18" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
       </button>
     </div>
@@ -192,6 +218,7 @@
 <div class="ov" id="more-ov" onclick="ocMore(event)">
   <div class="sheet">
     <div class="sh-handle"></div>
+    <div class="sh-title">Settings</div>
     <div class="more-rows">
       <div class="more-row" onclick="closeMore(); newSess()">
         <div class="more-row-info">
@@ -216,8 +243,8 @@
       </div>
       <div class="more-row" onclick="closeMore(); openCfg()">
         <div class="more-row-info">
-          <div class="more-row-label">Settings</div>
-          <div class="more-row-sub">API keys and config</div>
+          <div class="more-row-label">Keys and repository</div>
+          <div class="more-row-sub">API key, GitHub token, data repo</div>
         </div>
         <span class="more-chev">→</span>
       </div>
@@ -291,20 +318,6 @@
   </div>
 </div>
 
-<script src="miles-archive.js?v=6"></script>
-<script>
-(function(){
-  var c = document.getElementById('stars');
-  for (var i = 0; i < 200; i++) {
-    var s = document.createElement('div');
-    s.className = 'star';
-    s.style.left = (Math.random() * 100) + '%';
-    s.style.top  = (Math.random() * 100) + '%';
-    s.style.animationDelay    = (Math.random() * 6) + 's';
-    s.style.animationDuration = (4 + Math.random() * 5) + 's';
-    c.appendChild(s);
-  }
-})();
-</script>
+<script src="miles-archive.js?v=9"></script>
 </body>
 </html>

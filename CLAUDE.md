@@ -1,6 +1,6 @@
 # miles-archive — Claude Code Reference
 
-*Last updated: 2026-10-12*
+*Last updated: 2026-11-23*
 
 → Project overview and self-hosting: [README.md](README.md)
 → Feature status and planned work: [ROADMAP.md](ROADMAP.md)
@@ -9,17 +9,31 @@
 
 ## This Workspace
 
-App repo (`mmraguin/miles-archive`) — GitHub Pages source, four active files:
+App repo (`mmraguin/miles-archive`) — GitHub Pages source. Redesigned as "Aside" look and feel, app name stays Archive:
 
 ```
 miles-archive/
-├── index.html
-├── dashboard.html
-├── miles-archive.css
-└── miles-archive.js
+├── index.html         chat (home screen; three-dot menu → Entries, Insights, Settings)
+├── entries.html       calendar strip, timeline, entry detail (#YYYY-MM-DD)
+├── insights.html      radar charts, trend lines, health lines, themes/people/summary
+├── dashboard.html     previous dashboard, no longer linked from the menu
+├── miles-archive.css  one stylesheet for all pages
+├── miles-archive.js   app logic + chat UI; init() only runs when #app exists (index.html)
+├── aside-data.js      shared data layer for Entries and Insights (parse, SHA-keyed cache, model labels)
+├── entries.js
+└── insights.js
 ```
 
-Read all four app files before changing any one. `init()` at the bottom of `miles-archive.js` is guarded: only runs if `#app` exists (index.html). Dashboard calls `initDash()` explicitly. Don't remove that guard.
+The pre-redesign app is archived outside this repo at `miles-data/v0/` and in git history before the redesign commit.
+
+Read the app files you will change before changing them. Do not remove the `#app` guard around `init()`. Entries and Insights pages must not use `id="app"`.
+
+**Redesign notes**
+- Save/update bars are still DOM elements with the same IDs and handlers. When shown they move into `#chat` as AI-style bubbles (`initBarBubbles`). Reset the chat with `resetChat()`, never `chat.innerHTML = ...`.
+- Entries/Insights read journal files through `getFileInfo` and cache parsed records in localStorage (`ar_v2_records_1`, keyed by file SHA). Titles and tags come from a Haiku call, cached, never written to the journal.
+- Delete in Entries moves the file to `journal/deleted/YYYY/` (`FILES.deletedDaily`) then removes the original. Edit rewrites only the `## Narrative` section with the SHA the page loaded.
+- "Exclude from insights" is device-local (`ar_v2_excluded`).
+- All Time covers 2026 onward and charts monthly averages. Ratings run 0–5 (pain and anxiety 0 exist).
 
 ---
 
