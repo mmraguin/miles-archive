@@ -17,6 +17,8 @@ miles-archive/
 ├── entries.html       calendar strip, timeline, entry detail (#YYYY-MM-DD)
 ├── insights.html      radar charts, trend lines, health lines, themes/people/summary
 ├── dashboard.html     previous dashboard, no longer linked from the menu
+├── manifest.webmanifest  web-app manifest (Add to Home Screen)
+├── images/            source art (favicon, app icon, logo) plus sized copies used by the pages
 ├── miles-archive.css  one stylesheet for all pages
 ├── miles-archive.js   app logic + chat UI; init() only runs when #app exists (index.html)
 ├── aside-data.js      shared data layer for Entries and Insights (parse, SHA-keyed cache, model labels)
@@ -41,6 +43,8 @@ Read the app files you will change before changing them. Do not remove the `#app
 
 No hardcoded keys. Stored in `localStorage`:
 `ar_ant` (Anthropic), `ar_gh` (GitHub PAT, repo scope), `ar_repo`, `ar_drafts`
+
+Redesign caches (all safe to clear): `ar_v2_records_1` (parsed entries keyed by SHA), `ar_v2_excluded` (device-local exclusions), `ar_v2_weekly`, `ar_v2_enrich_block`, `ar_v2_weekly_block`. sessionStorage: `ar_fetch` (Entries → chat handoff), `ar_ins_state`.
 
 ---
 
@@ -133,6 +137,8 @@ Each bar queued via `S._queued*`. After entry/review saves, `triggerPostEntryRev
 - Read all four app files before changing any of them
 - Match existing code style exactly
 - Wrap all localStorage in try/catch
+- Layout is responsive at 700px (iPad) and 900px (two-pane Entries, two-column Insights) in `miles-archive.css`; check phone, iPad and desktop widths after changing layout
+- Icon sizes: favicon 32/64, apple-touch 180, manifest 192/512. Regenerate sized copies from `images/favicon.png` and `images/app icon.png` with `sips` if the art changes
 - Add new data paths to `FILES`; do not add path literals to feature code
 - Never infer a save path from AI-generated content
 - Never let model output populate or replace `## Verbatim`; source text must come from `S.verbatimInputs`

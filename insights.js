@@ -364,19 +364,19 @@
     if (!st.recs.length) {
       html += `<div class="state"><div class="state-title">No entries in this period</div><div class="state-sub">Write in chat and they’ll show up here.</div></div>`;
     } else if (st.section === 'overview') {
-      html += `<div class="radars"><div class="radar-col"><div class="rt">Physical</div>${radarSVG('physical')}</div><div class="radar-col"><div class="rt">Mental</div>${radarSVG('mental')}</div></div>
+      html += `<div class="ins-grid"><div class="ins-main"><div class="radars"><div class="radar-col"><div class="rt">Physical</div>${radarSVG('physical')}</div><div class="radar-col"><div class="rt">Mental</div>${radarSVG('mental')}</div></div>
         <div class="insp" id="insp-radar" aria-live="polite">${rated ? 'Tap a label or point to see its rating and entry.' : ''}</div>
         <div class="chart-note">Scale 0 to 5, centre is 0. Pain and anxiety show intensity: higher means more. Averages cover ${rated} rated ${rated === 1 ? 'entry' : 'entries'}.</div>
-        <h2 class="sec-h">Trends</h2>${trendBlock(st.group, false)}
-        <div id="extras">${extrasHTML()}</div>`;
+        <h2 class="sec-h">Trends</h2>${trendBlock(st.group, false)}</div>
+        <aside class="ins-side"><div id="extras">${extrasHTML()}</div></aside></div>`;
     } else if (st.section === 'physical' || st.section === 'mental') {
       const g = st.section;
-      html += `<div class="radar-solo"><div class="rt">${g === 'physical' ? 'Physical' : 'Mental'}</div>${radarSVG(g)}</div>
+      html += `<div class="ins-grid two"><div class="ins-main"><div class="radar-solo"><div class="rt">${g === 'physical' ? 'Physical' : 'Mental'}</div>${radarSVG(g)}</div>
         <div class="insp" id="insp-radar" aria-live="polite">${rated ? 'Tap a label or point to see its rating and entry.' : ''}</div>
-        <div class="chart-note">Scale 0 to 5, centre is 0.${g === 'physical' ? ' Pain shows intensity: higher means more.' : ' Anxiety shows intensity: higher means more.'}</div>
-        <h2 class="sec-h">Trends</h2>${trendBlock(g, true)}`;
+        <div class="chart-note">Scale 0 to 5, centre is 0.${g === 'physical' ? ' Pain shows intensity: higher means more.' : ' Anxiety shows intensity: higher means more.'}</div></div>
+        <div class="ins-main"><h2 class="sec-h first">Trends</h2>${trendBlock(g, true)}</div></div>`;
     } else {
-      html += healthBlock();
+      html += `<div class="ins-narrow">${healthBlock()}</div>`;
     }
     body.innerHTML = html;
   }

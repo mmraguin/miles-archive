@@ -172,6 +172,7 @@
       if (!recs.length) { renderTimelineState('empty', st.query ? 'Nothing matches that search' : (st.filters.ratings || st.filters.flagged) ? 'No entries match these filters' : 'No entries on or before this date'); return; }
       el.innerHTML = (failedNow ? `<div class="warn-note">${failedNow} ${failedNow === 1 ? 'entry' : 'entries'} couldn’t be loaded. Pull down to reload the page and try again.</div>` : '') + recs.map(rowHTML).join('') +
         (list.length > st.shown ? '<button class="more" id="more">Earlier entries</button>' : '<div class="end">That’s everything</div>');
+      markActive(location.hash.replace('#', ''));
       const more = $('more'); if (more) more.onclick = () => { st.shown += PAGE; renderTimeline(false); };
       AD.enrich(recs.filter(r => !r.enriched)).then(() => { if (token === renderToken) patchTitles(recs); });
     } catch (err) {
@@ -204,16 +205,33 @@
   }
 
   // ── Detail ──────────────────────────────────────────────────────────────────
+  // Wide screens (iPad landscape, desktop) show the list and the open entry side by side.
+  const wideMQ = window.matchMedia('(min-width: 900px)');
+  function markActive(d) {
+    document.querySelectorAll('.entry.active').forEach(x => x.classList.remove('active'));
+    if (d) document.querySelector(`.entry[data-d="${d}"]`)?.classList.add('active');
+  }
   function route() {
     const h = location.hash.replace('#', '');
-    if (/^\d{4}-\d{2}-\d{2}$/.test(h)) openDetail(h);
-    else { $('detail-screen').hidden = true; $('list-screen').hidden = false; }
+    const wide = wideMQ.matches;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(h)) {
+      $('list-screen').hidden = !wide;
+      markActive(h);
+      openDetail(h);
+    } else {
+      $('list-screen').hidden = false;
+      markActive(null);
+      st.detail = null;
+      $('detail-screen').hidden = !wide;
+      if (wide) $('detail').innerHTML = '<div class="state"><div class="state-title">Select an entry</div><div class="state-sub">Pick one from the list to read it here.</div></div>';
+    }
   }
+  wideMQ.addEventListener?.('change', route);
   window.addEventListener('hashchange', route);
   $('back-btn').onclick = () => { if (history.length > 1) history.back(); else location.hash = ''; };
 
   async function openDetail(date) {
-    $('list-screen').hidden = true; $('detail-screen').hidden = false;
+    $('list-screen').hidden = !wideMQ.matches; $('detail-screen').hidden = false;
     const el = $('detail');
     el.innerHTML = '<div class="sk sk-s"></div><div class="sk sk-h"></div><div class="sk sk-l"></div><div class="sk sk-l"></div>';
     try {

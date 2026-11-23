@@ -1,6 +1,6 @@
 # miles-archive — Roadmap
 
-*Last updated: 2026-10-12*
+*Last updated: 2026-11-23*
 
 → Project overview and self-hosting: [README.md](README.md)
 → Implementation context for development: [CLAUDE.md](CLAUDE.md)
@@ -11,6 +11,10 @@ This file tracks feature status and planned work. Update it when features ship, 
 
 ## Planned
 
+- [ ] **Real-device QA of the Aside redesign** — swipe timestamps, tap-to-copy, header collapse, dictation, Add to Home Screen, and live GitHub writes (edit summary, delete) have only been exercised in headless Chrome with a stubbed GitHub.
+- [ ] **Face ID app lock** — WebAuthn platform passkey gate in front of the UI. A screen lock only; keys in localStorage are not encrypted by it.
+- [ ] **Desktop send key** — Enter to send and Shift+Enter for a new line on hover-and-keyboard devices. Phones keep Shift+Enter to send.
+- [ ] **Durable "exclude from insights"** — currently device-local (`ar_v2_excluded`); a frontmatter field would sync across devices but changes the journal schema.
 - [ ] **Dynamic section monitoring** — console-log character/token estimates for `patterns.md`, `chat-insights.md`, `people-notes.md`, `people-profile.md` inside `getSysPrompt()`. Surface a warning when any section exceeds ~3000 tokens. Revisit when sessions feel heavy or costs tick up.
 - [ ] **Review mode system prompt persistence** — store `buildReviewPrompt` result in `S._reviewSysPrompt`; use it for all turns in review mode via `callClaude`, not just the opening exchange. Currently the daily-session prompt (with Bevel data, graymatter, protocol) is active for all follow-up turns.
 - [ ] **`_midSessionSummary` to system prompt** — inject as a third cached system block instead of prepending to the user message each turn. Saves ~800 tokens × N uncached input per call on long sessions. Requires moving injection out of `sendMsg` and into the `system` array in `callClaude`.
@@ -21,13 +25,21 @@ This file tracks feature status and planned work. Update it when features ship, 
 
 - [ ] **Explicit non-daily session modes** — add dedicated weekly/monthly flows only if needed; each mode must have its own prompt, schema, and canonical route instead of inferring a destination from generated text.
 - [ ] **Clinical summaries** — paths for `summaries/psychiatrist/` and `summaries/rheumatologist/` exist but unused. Could be activated with a dedicated session type or explicit trigger phrase.
-- [ ] **Dashboard: people-notes integration** — surface relationship narratives in the Inner Circle section alongside velocity data.
-- [ ] **Dashboard: review-log integration** — show last review date and key next steps on dashboard.
+- [ ] **Insights: people-notes integration** — surface relationship narratives next to the people-mentioned counts. (Replaces the dashboard Inner Circle item.)
+- [ ] **Insights: review-log integration** — show last review date and key next steps.
+- [ ] **Retire `dashboard.html`** — unlinked since the redesign; remove it and its dashboard code in `miles-archive.js` once Insights is trusted.
+- [ ] **Insights beyond 2026** — All Time covers 2026 onward (ratings begin Mar 2026); older years would need a lighter loader.
+- [ ] **Titles in the journal** — entry titles and tags are generated and cached per device; writing them into frontmatter would make them durable but changes the schema.
 
 ---
 
 ## Completed
 
+- [x] **Responsive layout** — phone single column; iPad wider column; 900px and up gets a framed chat column, two-pane Entries (list and entry) and two-column Insights; hover reveals timestamps and the copy icon on mouse devices *(Nov 23, 2026)*
+- [x] **App icons and web-app install** — favicon, circular display photo in the chat header, apple-touch icon, `manifest.webmanifest`, standalone display *(Nov 23, 2026)*
+- [x] **Insights screen** — Physical and Mental radars (0–5), Physical/Mental trend lines with metric pills, Sleep and SpO₂ lines with separate unit axes, themes, people mentioned, second-person weekly summary; All Time shows monthly averages; gaps are never filled *(Nov 23, 2026)*
+- [x] **Entries screen** — week strip, timeline, search and filters, editorial entry detail with original messages, edit summary (Narrative only), delete (moves to `journal/deleted/`), exclude from insights, continue in chat *(Nov 23, 2026)*
+- [x] **Aside redesign of Chat** — graphite theme, rounded bubbles, three-dot menu (Entries, Insights, Settings), save bars as chat bubbles with a pending-count badge, swipe-for-timestamps, tap/long-press copy, collapsing header, new composer with dictation; app name stays Archive *(Nov 23, 2026)*
 - [x] **Verbatim journal source preservation** — schema-v3 entries put a compact AI summary first and append exact textarea submissions in an app-owned `## Verbatim` section; same-day continuations preserve prior source text and append only new submissions *(Oct 12, 2026)*
 - [x] **File routing and write-safety pass** — canonical `FILES` registry; explicit daily routing; original-SHA conflict protection; typed GitHub fetch failures; SHA-based dashboard cache invalidation; versioned daily output; dynamic quarter markers; current review-heading parsing *(Oct 12, 2026)*
 - [x] **Daily journal entry capture** — Claude conversation → `<<<ENTRY_START>>>` markers → save to `journal/daily/YYYY/YYYY-MM-DD.md`
