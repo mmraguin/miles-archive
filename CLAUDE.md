@@ -21,7 +21,7 @@ miles-archive/
 ├── images/            source art (favicon, app icon, logo) plus sized copies used by the pages
 ├── miles-archive.css  one stylesheet for all pages
 ├── miles-archive.js   app logic + chat UI; init() only runs when #app exists (index.html)
-├── aside-data.js      shared data layer for Entries and Insights (parse, SHA-keyed cache, model labels)
+├── archive-data.js    shared data layer for Entries and Insights (parse, SHA-keyed cache, model labels)
 ├── entries.js
 └── insights.js
 ```
@@ -42,9 +42,9 @@ Read the app files you will change before changing them. Do not remove the `#app
 ## Credentials
 
 No hardcoded keys. Stored in `localStorage`:
-`ar_ant` (Anthropic), `ar_gh` (GitHub PAT, repo scope), `ar_repo`, `ar_drafts`
+`ar_ant` (Anthropic), `ar_gh` (GitHub PAT, repo scope), `ar_repo`, `ar_drafts`, `ar_evo_offered` (date an evolution entry was last offered)
 
-Redesign caches (all safe to clear): `ar_v2_records_1` (parsed entries keyed by SHA), `ar_v2_excluded` (device-local exclusions), `ar_v2_weekly`, `ar_v2_enrich_block`, `ar_v2_weekly_block`. sessionStorage: `ar_fetch` (Entries → chat handoff), `ar_ins_state`.
+Redesign caches (all safe to clear): `ar_v2_records_1` (parsed entries keyed by SHA), `ar_v2_excluded` (device-local exclusions), `ar_v2_weekly`, `ar_v2_enrich_block`, `ar_v2_weekly_block`. Legacy dashboard cache: `ar_dash_cache`. sessionStorage: `ar_fetch` (Entries → chat handoff), `ar_ins_state`.
 
 ---
 
@@ -57,7 +57,7 @@ Redesign caches (all safe to clear): `ar_v2_records_1` (parsed entries keyed by 
 'anthropic-dangerous-direct-browser-access': 'true',  // missing = CORS fail
 ```
 
-**Max tokens:** `2500` default in `callClaude()` (optional 4th param). Main `sendMsg` passes `4096`. Post-entry review uses `3500`.
+**Max tokens:** `2500` default in `callClaude()` (optional 4th param). Main `sendMsg` passes `8192`. Post-entry review uses `3500`.
 
 **System prompt memoization:** `getSysPrompt()` wraps `buildSysPrompt()` — builds once per session, stored in `S._cachedSysPrompt`. Invalidated when state.md, patterns.md, goals-summary.md, chat-insights.md, lessons.md, or threads.md are saved mid-session. Cleared on session reset.
 
@@ -77,7 +77,7 @@ Redesign caches (all safe to clear): `ar_v2_records_1` (parsed entries keyed by 
 
 **No native `confirm()`** — uses `inlineConfirm()` with stored callback.
 
-**iOS:** `touch-action: manipulation` on `*`, `visualViewport` resize listener, `env(safe-area-inset-bottom)` on input, click on `#input-inner` delegates to textarea.
+**iOS:** `touch-action: manipulation` on `*`, `visualViewport` listener that overrides `#app` height and position only while the keyboard is open (otherwise CSS `100dvh` sizes the app), `env(safe-area-inset-bottom)` on input, click on `#input-inner` delegates to textarea.
 
 ---
 
@@ -134,8 +134,10 @@ Each bar queued via `S._queued*`. After entry/review saves, `triggerPostEntryRev
 
 ## Working Rules
 
-- Read all four app files before changing any of them
+- Read every app file you will change, plus any file that shares its functions (`miles-archive.js` is loaded by all pages; `archive-data.js` by Entries and Insights)
 - Match existing code style exactly
+- Bump the `?v=` query on a script or stylesheet in every HTML page that loads it when you change that file
+- Tests: `node test-file-routing.js` runs in CI. `test-lessons-prompt.js` calls the live Anthropic API (`ANTHROPIC_API_KEY=... node test-lessons-prompt.js`), so it stays manual
 - Wrap all localStorage in try/catch
 - Layout is responsive at 700px (iPad) and 900px (two-pane Entries, two-column Insights) in `miles-archive.css`; check phone, iPad and desktop widths after changing layout
 - Icon sizes: favicon 32/64, apple-touch 180, manifest 192/512. Regenerate sized copies from `images/favicon.png` and `images/app icon.png` with `sips` if the art changes

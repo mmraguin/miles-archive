@@ -1,4 +1,4 @@
-// ── Aside data layer ─────────────────────────────────────────────────────────
+// ── Archive data layer ─────────────────────────────────────────────────────────
 // Shared by entries.html and insights.html. Reads journal/daily/* through the
 // existing GitHub helpers in miles-archive.js, parses each file into a small
 // record, and caches records by file SHA in localStorage so repeat visits are cheap.

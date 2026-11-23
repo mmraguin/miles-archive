@@ -68,7 +68,7 @@ This file tracks feature status and planned work. Update it when features ship, 
 - [x] **patterns.md restructure + Obsidian wikilinks** — flat `##` sections with bold group labels; merge-unit per section; `[[YYYY-MM-DD]]` date format throughout *(Apr 6, 2026)*
 - [x] **Daily reflection tracking** — gratitude/wins/memory per session; Claude infers + confirms; `notes/reflections.md` running log with wikilinks and tags; `buildReflectionTrend()` injects last 3 days into system prompt *(Apr 6, 2026)*
 - [x] **Reverse-chronological notes ordering** — all notes files prepend newest entries first; `mergeReflectionsUpdate()` and chat-insights prompts updated to match *(Apr 6, 2026)*
-- [x] **Prompt caching + memoization** — `getSysPrompt()` wraps `buildSysPrompt()`; `S._cachedSysPrompt` built once per session; invalidated on state/patterns/goals/insights saves; `sendMsg` max_tokens raised to 4096; `S._deepContext` for ephemeral deep-fetch injection *(Apr 7, 2026)*
+- [x] **Prompt caching + memoization** — `getSysPrompt()` wraps `buildSysPrompt()`; `S._cachedSysPrompt` built once per session; invalidated on state/patterns/goals/insights saves; `sendMsg` max_tokens raised to 4096 (now 8192); `S._deepContext` for ephemeral deep-fetch injection *(Apr 7, 2026)*
 - [x] **fetchDeep window narrowed** — 4–14 → 4–10 days *(Apr 7, 2026)*
 - [x] **Session memory compression** — drop zone / pinned message architecture; `_midSessionSummary` built incrementally and injected into every subsequent API call; `_compressing` guard prevents concurrent jobs *(Apr 2026)*
 - [x] **Save bar UX refactor** — Later/Discard split (Later retains pending state, Discard clears); pending badge on nav shows count of retained note updates; notes-bar removed *(Apr 2026)*
