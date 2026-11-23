@@ -3658,14 +3658,20 @@ if (document.getElementById('app')) {
       const app   = document.getElementById('app');
       const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) ||
                     (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.userAgent));
-      if (isIOS) {
+      // Only override layout while the keyboard is open. Otherwise let CSS (100dvh)
+      // size the app, so a stale offsetTop/height can't leave the top cut off
+      // and a blank strip at the bottom.
+      const keyboardOpen = window.innerHeight - vv.height > 100;
+      if (isIOS && keyboardOpen) {
         app.style.height   = vv.height + 'px';
         app.style.position = 'fixed';
         app.style.top      = vv.offsetTop + 'px';
         app.style.left     = vv.offsetLeft + 'px';
         app.style.width    = vv.width + 'px';
       } else {
-        app.style.height = vv.height + 'px';
+        app.style.height = app.style.position = app.style.top =
+          app.style.left = app.style.width = '';
+        if (isIOS && window.scrollY) window.scrollTo(0, 0);
       }
       setTimeout(() => {
         const chat = document.getElementById('chat');

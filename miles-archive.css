@@ -1089,10 +1089,9 @@ html, body {
   .e-title { font-size: 21px; } .e-sum { font-size: 14px; }
   .detail { padding: 6px 26px 48px; } .d-title { font-size: 34px; } .d-sum p, .d-sum-p { font-size: 16px; }
   .d-msgs .bub { font-size: 15px; }
-  .radars { max-width: 600px; margin-left: auto; margin-right: auto; }
-  .chart-wrap { max-width: 540px; margin-left: auto; margin-right: auto; }
+  /* Insights: one centered column so radars, text, controls and chart share an edge */
+  .ins-main, .ins-side { max-width: 600px; margin-left: auto; margin-right: auto; }
   .ins-controls .seg { max-width: 460px; }
-  .ins-grid .chart-wrap { margin-left: 0; }
   /* sheets become centered dialogs */
   .ov { justify-content: center; }
   .sheet { border-radius: 20px; max-width: 520px; width: calc(100% - 40px); max-height: 80dvh; padding-bottom: 28px; }
@@ -1118,6 +1117,7 @@ html, body {
   /* Insights: charts left, themes / people / summary right */
   #ins-screen .page-head, #ins-screen .ins-controls, #ins-screen .ins-body { padding-left: 40px; padding-right: 40px; }
   .ins-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 48px; align-items: start; }
+  .ins-main, .ins-side { max-width: none; margin-left: 0; margin-right: 0; }
   .ins-grid.two { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .ins-side { border-left: 1px solid var(--line); padding-left: 36px; }
   .ins-side .ins-sec:first-child { margin-top: 0; border-top: none; padding-top: 0; }
