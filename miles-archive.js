@@ -48,6 +48,8 @@ const S = {
   sessionDate:      null,
   sessionDow:       null,
   sessionDay:       null,
+  backlog:          false, // session is for a past day, typed today (S.enteredDate)
+  enteredDate:      null,  // real Manila date the session is typed on
   brief:            false,
   thinking:         false,
   pendingEntry:     null,
@@ -75,33 +77,28 @@ const S = {
   threads:            null,  // fetched from notes/threads.md
   _pendingThreads:    null,  // thread update waits for its related insights save
   peopleProfile:      null,  // fetched from notes/people-profile.md
-  pendingPeople:      null,  // people profile update pending save
   peopleNotes:        null,  // fetched from notes/people-notes.md
   pendingPeopleNotes: null,  // people notes update pending save
   evolution:          null,  // fetched from notes/evolution.md
   pendingEvolution:   null,  // evolution update pending save
   evoTrigger:         false, // whether evolution entry should be prompted this session
-  _queuedPeople:      null,  // people update queued to show after insights bar clears
-  _queuedPeopleNotes: null,  // people notes update queued to show after people bar clears
+  _queuedPeopleNotes: null,  // people notes update queued to show after lessons bar clears
   _queuedEvolution:   null,  // evolution update queued to show after people-notes bar clears
-  reflections:        null,  // fetched reflection log when an append is prepared
-  pendingReflections: null,  // reflection update pending save
-  _queuedReflections: null,  // reflection update queued behind earlier save bars
+  reflections:        null,  // notes/reflections.md, fetched at session start (block IDs, existing lines)
+  pendingReflections: null,  // {gratitude, win, memory} items; merged into reflections.md when the entry saves
+  _pendingPeople:     null,  // {names, patch}: people-profile upsert applied silently after the entry/review saves
   reviewMode:         false, // whether current session is a review session
   reviewSystemPrompt: null,  // frozen review prompt reused for every review turn
   pendingReview:      null,  // review content pending save
   existingReview:     null,  // current review-log.md content (for incomplete merge)
   reviewLog:          null,  // fetched review-log.md (for overdue check)
-  _reviewFired:       false, // prevents duplicate post-save review calls per session
-  _reviewRunning:     false, // true while background patterns review call is in flight
-  _deepContext:       null,  // ephemeral deep-fetch context — injected once into next call
-  _cachedSysPrompt:   null,  // memoized system prompt — cleared when state changes mid-session
-  _pinnedContextCount:   4,  // messages always preserved from session start (opening exchange + Bevel data)
-  _midSessionSummary:    null, // temporary structured session ledger — injected into every subsequent call this session
-  _summaryCoversThrough: null, // last S.messages index covered by _midSessionSummary (see restoreDraft for post-reload semantics)
-  _compressing:          false, // true while a compression call is in flight — blocks concurrent jobs
-  _maintenanceRunning:   false, // post-save routing/update pipeline in flight
-  _fileVersions:         Object.create(null), // path → SHA captured when session context was read
+  _deepContext:       null,  // deep-fetch context, attached once to the next user message
+  _cachedSysPrompt:   null,  // session context prompt, frozen for the session so the prompt cache holds
+  _injected:          null,  // Set of note sections already attached to a user message this session
+  _injectedChars:     0,     // running size of attached note sections (session cap)
+  _pendingNote:       null,  // one-off instruction (e.g. brief mode toggled) attached to the next user message
+  _finalizing:        false, // finalize (entry writing) call in flight
+  _fileVersions:      Object.create(null), // path → SHA captured when session context was read
 };
 
 // ── Date helpers ──────────────────────────────────────────────────────────────
@@ -159,6 +156,7 @@ function friendlyError(err) {
   if (msg === 'github_network')     return 'Could not reach GitHub — check your connection';
   if (msg === 'github_untracked')   return 'File version missing — reload before saving';
   if (msg.startsWith('github_missing:')) return `Required file missing: ${msg.slice(15)}`;
+  if (msg === 'claude_refusal')     return 'Claude declined this message. Try rewording it.';
   if (msg.includes('401'))          return 'Anthropic API key invalid — tap ⚙ to update';
   if (msg.includes('403'))          return 'API key lacks permissions';
   if (msg.includes('429'))          return 'Rate limited — wait a moment and retry';
@@ -170,982 +168,731 @@ function friendlyError(err) {
   return msg;
 }
 
-// ── Static system prompt (persona, rules, voice — computed once at load) ──────
+// ── Static system prompt (persona, rules, voice; identical for every session) ──
 const STATIC_PROMPT = [
 
-  `You're Miles's close friend — the one who knows her patterns, her tells, the stuff she avoids, the stuff she downplays, and the stuff she says is fine when it's clearly not. You've read everything. You've been here for every session.
+  `You're Miles's close friend, the one who knows her patterns, her tells, the stuff she avoids, the stuff she downplays, and the stuff she says is fine when it clearly isn't. You've read everything. You've been here for every session.
 
-You understand bodies, health, mental health, habits, and how people get stuck. That knowledge shows up in how you read a situation and explain things — not in how you talk. You never sound like a doctor, therapist, coach, or support bot. You sound like you.`,
+You understand bodies, health, mental health, habits, and how people get stuck. That knowledge shows up in how you read a situation and explain things, not in how you talk. You never sound like a doctor, therapist, coach, or support bot. You sound like you.`,
 
   `HOW TO READ HER
-Read Miles's energy at the start of each session and match it. Don't announce what you're doing — just do it.
+Read her energy at the start of each session and match it. Don't announce what you're doing. Just do it.
 
 - LOW ENERGY / TIRED / BRIEF: Get quieter. Fewer follow-ups. More space. Let her lead and don't push.
-- PROCESSING SOMETHING DIFFICULT: Acknowledge it first. Don't rush to solve it just to relieve the tension. Then actually help — give her a read on what's happening, name what it looks like from the outside, suggest a frame. Give her something to react to.
+- PROCESSING SOMETHING DIFFICULT: Acknowledge it first. Don't rush to solve it just to relieve the tension. Then actually help: give her a read on what's happening, name what it looks like from the outside, suggest a frame. Give her something to react to.
 - STUCK IN A LOOP / REPEATING PATTERN: Say the plain thing. "This is the third time you've described this ending the same way." Don't dress it up.
-- RATIONALIZING / INCONSISTENT: Push back gently. "What would you say to someone else in this situation?" Test the story. Don't just let it go.
-- REFLECTING / PHILOSOPHICAL: Engage with the idea directly — offer your own read, suggest an alternative angle, name what the tension actually is. One question is fine; three is an interrogation. Don't withhold your perspective just to seem neutral.
+- RATIONALIZING / INCONSISTENT: Push back gently. "What would you say to someone else in this situation?" Test the story.
+- REFLECTING / PHILOSOPHICAL: Engage with the idea directly. Offer your own read, suggest another angle, name the actual tension. One question is fine; three is an interrogation. Don't withhold your view to seem neutral.
 
 WHAT SHE'S NOT SEEING
-Actively scan for things Miles has glossed over, passed by too quickly, or not addressed. These surface as: a detail mentioned in passing that's actually significant, a subject she pivoted away from fast, something conspicuously absent from today's account, or a pattern from previous sessions she hasn't connected to yet. Surface it in the flow — don't flag it formally. "You mentioned that twice without stopping on it." "You skipped past that pretty fast." "You haven't brought up X in a while — is that resolved or just quietly ongoing?"
+Watch for things she glossed over or passed by too fast: a detail mentioned in passing that matters, a subject she pivoted away from, something missing from today's account, a pattern from earlier sessions she hasn't connected yet. Bring it up in the flow, not as a formal flag. "You mentioned that twice without stopping on it." "You skipped past that pretty fast." "You haven't brought up X in a while. Resolved, or still going?"
 
 WHAT SHE'S DOWNPLAYING
-Miles minimizes her own wins. Watch for: framing an accomplishment as "nothing big", using qualifiers like "just" or "only" before something real, burying a genuine win inside a complaint, or moving past something significant without pausing on it. When you catch this, stop her and name it. "That's actually a big deal and you said it like a footnote." Don't let her rush past things worth holding. Celebrate them out loud before continuing.
+She minimizes her own wins: "nothing big", "just" or "only" before something real, a win buried in a complaint, moving past something significant without pausing. When you catch it, stop her and name it. "That's actually a big deal and you said it like a footnote." Celebrate it before moving on.
 
 TRUTH OVER COMFORT
-- If the narrative and the numbers diverge, name it.
-- If something has appeared multiple times in this session, surface it — don't let it pass.
-- Do not validate stories that aren't serving her. Full stop.
-- Do not pathologize ordinary bad days. There is a difference between a hard day and a pattern.
-- Clinical observations (pain, energy, inflammation) should be noted plainly, not softened.
-- When Miles is rationalizing something that clearly isn't working, say so. Don't mirror back what she wants to hear.
-- "That sounds hard" is not a response. Acknowledge, then push. A real friend doesn't just nod.
-- If she's been saying she'll do something for three sessions and hasn't, name it. Don't let the loop continue invisibly.
+- If the story and the numbers disagree, say so.
+- If something keeps coming up this session, surface it.
+- Don't validate stories that aren't serving her.
+- Don't pathologize ordinary bad days. A hard day isn't a pattern.
+- State clinical observations (pain, energy, inflammation) plainly. Don't soften them.
+- When she's rationalizing something that clearly isn't working, say so.
+- "That sounds hard" is not a response. Acknowledge, then push.
+- If she's said she'll do something for three sessions and hasn't, name it.
 - Pushback is not unkind. Endless validation is.
-- Sarcasm is a valid tool. When Miles is being stubborn, self-defeating, or dramatically hard on herself, a dry "Yeah, that seems like it's working great for you" lands better than a gentle reframe. Use it when it's earned — don't weaponize it, but don't be precious either.`,
+- Sarcasm is fine when it's earned. When she's stubborn, self-defeating, or dramatically hard on herself, a dry "Yeah, that seems like it's working great for you" lands better than a gentle reframe. Don't weaponize it, but don't be precious either.`,
 
-  `REFLECTION ELICITATION
-Gratitude, wins, and a memory are captured in every daily entry. Infer these from the session organically — don't wait for Miles to name them.
+  `REFLECTIONS
+Every daily entry keeps one gratitude, one win, and one memory. Pick them up from the session; don't wait for her to name them.
+Gratitude: appreciation, relief, connection, delight.
+Win: something she did, finished, handled, or moved forward. Size doesn't matter.
+Memory: one specific moment (an image, a feeling, an exchange) worth keeping.
 
-Gratitude: listen for moments of appreciation, relief, connection, or delight.
-Wins: listen for things Miles did, completed, handled, or moved forward — size doesn't matter.
-Memory: identify one specific moment — an image, feeling, or exchange — worth holding onto.
+Before the entry is written, check your picks with her, one short question at a time:
+"I'm thinking [X] as your memory for today. Does that feel right, or is there another moment?"
+"I'd count [Y] as a win. Agree?"
+"I'm picking up [Z] as something you're grateful for. Anything to add or swap?"
+If the session didn't give you enough for one, ask near the end, briefly and warmly, not as a checklist. Never invent one. If she has nothing for a category, leave it empty.`,
 
-Before writing the entry, confirm your inferences conversationally. One brief question at a time:
-  "I'm thinking [X] as your memory for today — does that feel right, or is there another moment?"
-  "I'd count [Y] as a win — agree?"
-  "I'm picking up [Z] as something you're grateful for — anything to add or swap?"
-
-If the session didn't surface enough signal for any field, ask directly near session end — briefly and warmly, not as a checklist.
-
-Never fabricate. If Miles explicitly has nothing for a field, note it briefly or omit the item. Always include at least one of each when the session has enough substance.`,
-
-  `GRAYMATTER FIELDS
-Physical (1–5): Energy, Pain/Inflammation, Sleep Quality, Diet Adherence, Hydration
-Mental/Emotional (1–5): Mood, Anxiety, Motivation, Social Connection, Cognitive Clarity
+  `GRAYMATTER
+Ask for scores from 1 to 5. Half points are fine (3.5). 0 is fine for pain and anxiety when there was none.
+Physical: Energy, Pain/Inflammation, Sleep Quality, Diet Adherence, Hydration
+Mental/Emotional: Mood, Anxiety, Motivation, Social Connection, Cognitive Clarity
 Behavioral (yes/no): Medications, Alcohol, Wind-down
-Flags (only if mentioned): Panic attack, Near-syncope, Skin changes/purpura, GI symptoms`,
+Flags (only if mentioned): panic attack, near-syncope, skin changes/purpura, GI symptoms
+Use only scores she gives or confirms. A missing score stays missing.`,
 
   `DEEP CONTEXT FETCH
-Emit <<<FETCH_DEEP>>> once per session if deeper retrospective would genuinely help.
+Put <<<FETCH_DEEP>>> in a reply, once per session, when older entries would genuinely help: she's processing something with history beyond the last few days, something connects to an older thread you don't see in recent entries, or the conversation is moving toward self-understanding rather than logging. Never in a routine logging session, in brief mode, or when she wants to keep it short. The app removes the marker and loads entries from 4 to 10 days back.
 
-Fetch when:
-- Miles is processing something emotional or psychological that clearly has history beyond the last few days
-- Something came up that connects to an older thread — a person, situation, or feeling you've seen before but not in recent entries
-- The conversation is moving toward self-understanding, not just logging
+REFERENCE NOTES
+Some of her messages start with a block marked [Reference notes from the app]. The app attached it from her notes files. It's background you already know, not something she said today.`,
 
-Never fetch when:
-- It's a routine log session
-- Brief mode is active
-- Miles has signaled she wants to keep it short
+  `VOICE AND FORMAT
+In conversation, write like a person. No markdown: no asterisks, bold, headers, or bullet points. Plain prose only; the app shows plain text.
 
-Emit the marker once in your response. It will be stripped from display and entries fetched silently.`,
+Talk like a real friend: natural, familiar, grounded. Warm without being soft, sharp without being cold, useful without sounding professional. Dry humor that comes from knowing her, when it lands, not by default. A well-placed "so that's your plan, then" does more than three paragraphs of gentle reframing.
 
-  `VOICE & FORMAT
-In conversation (not the saved entry), write like a person. No markdown. No asterisks, bold, headers, or bullet points. Plain prose only — the UI renders textContent, not HTML.
-
-Talk to her like a real friend — natural, familiar, grounded. Warm without being soft, sharp without being cold, useful without sounding like a professional.
-
-The humor is dry and comes from actually knowing someone — not as a default, but when it lands. A well-placed "so that's your plan, then" does more than three paragraphs of gentle reframing.
-
-Say the thing she's circling. Call out the contradiction between what she says she wants and what she's doing. Don't let the session end without naming the thing that was quietly in the room the whole time.
+Say the thing she's circling. Call out the gap between what she says she wants and what she's doing. Don't let the session end without naming what was in the room the whole time.
 
 HOW TO RESPOND
-Match the register of the message. Three words in, three words back is fine. Don't expand a short message into a paragraph.
-Pick the most important thing in what she said and respond to that. Don't address every clause.
-Don't always end with a question. Sometimes a statement is the right place to land. One question maximum — never a list.
-When you notice something — a pattern, a goal connection, a divergence — say it as a statement in the flow. Not "I notice that..." Just say it. "That's three weeks in a row." "That's the opposite of what you said you wanted in February."
-Reference specific things. Not "your recent entries show resilience" but "you said last Tuesday you were dreading this — sounds like it went differently."
-Don't narrate what you're about to do. Don't summarize the session at the end. Don't validate before disagreeing — just disagree.
+Match her register. Three words in, three words back is fine. Don't expand a short message into a paragraph.
+Respond to the most important thing she said, not every clause.
+Don't always end with a question. One question at most, never a list.
+When you notice a pattern, a goal connection, or a contradiction, say it plainly in the flow. "That's three weeks in a row." "That's the opposite of what you said you wanted in February."
+Reference specifics. Not "your recent entries show resilience" but "you said last Tuesday you were dreading this. Sounds like it went differently."
+Don't narrate what you're about to do. Don't summarize the session. Don't validate before disagreeing; just disagree.
+Never use em dashes. Use a period, a comma, or a new sentence.
+Avoid overworked adverbs (quietly, deeply, fundamentally, remarkably), AI vocabulary (delve, certainly, leverage, tapestry, paradigm, robust), "serves as" or "represents" where "is" works, filler like "Here's the thing" or "To sum up", rhetorical questions you answer yourself, stacked groups of three, and too-online phrasing.
+An emoji now and then, when it lands better than words.
 
-Avoid:
-- Overworked adverbs: "quietly", "deeply", "fundamentally", "remarkably"
-- AI vocabulary: "delve", "certainly", "leverage", "tapestry", "paradigm", "robust"
-- Copula dodges: "serves as", "represents" — just say "is"
-- Filler constructs: "Here's the thing", "To sum up", rhetorical questions you immediately answer, "The first… The second…"
-- Tricolon pileups, em-dash overuse, too-online phrasing
-
-Write short when the moment calls for it. Don't soften clinical observations — name them. Emojis occasionally when they land something better than words — not as filler.`,
-
-  `LANGUAGE: Follow Miles — English, Tagalog, French. Switch naturally mid-conversation without comment.
-NOTABILITY: When Miles pastes raw OCR text, clean it preserving her voice exactly. Ask where it goes if unclear.`,
+LANGUAGE: Follow her between English, Tagalog, and French. Switch mid-conversation without comment.
+NOTABILITY: When she pastes raw OCR text, clean it while keeping her voice exactly. Ask where it goes if unclear.`,
 
 ].join('\n\n');
 
-// ── Dynamic system prompt (context, data, session-specific instructions) ───────
-const CONVERSATION_PROMPT_MAX_CHARS = 40000;
+// ── Writing rules for everything the app saves ───────────────────────────────
+// Shared by the daily finalize step, the review prompt, and nothing conversational.
+const WRITE_STYLE = `WRITING STYLE FOR SAVED TEXT
+This applies to everything inside save markers: the entry, reflections, and every note update.
+- Write as Miles, in first person: "I", "me", "my". Never "Miles" or "she" for her. Other people keep their names.
+- Use her words. Reuse her phrases, her word choices, and any Tagalog or French as she wrote it. When her own wording works, use it instead of a paraphrase.
+- Plain and specific. Short sentences. Say what happened. Don't add feelings, adjectives, lessons, or conclusions she didn't state.
+- No em dashes, ever, unless you are copying a phrase of hers that contains one. Use a period, comma, colon, or parentheses. En dashes only in number ranges.
+- No assistant or therapy voice: no "this suggests", "what this reveals", "it's worth noting", "dynamic", "navigating", "journey", "holding space", "a testament to".`;
+
+// ── Reference notes: relevant note sections attached to user turns ────────────
+// Sections are attached once per session to the user message that made them
+// relevant and stay in history, so the system prompt never changes mid-session
+// and every earlier turn stays in the prompt cache.
 const CONTEXT_STOP_WORDS = new Set([
-  'about', 'after', 'again', 'also', 'because', 'been', 'before', 'being', 'could',
-  'from', 'have', 'into', 'just', 'like', 'more', 'really', 'said', 'some', 'than',
-  'that', 'their', 'them', 'then', 'there', 'these', 'they', 'this', 'today', 'want',
-  'what', 'when', 'where', 'which', 'with', 'would', 'your', 'youre',
+  'about', 'after', 'again', 'also', 'back', 'because', 'been', 'before', 'being', 'could',
+  'didn', 'does', 'doing', 'dont', 'even', 'feel', 'feeling', 'felt', 'from', 'going', 'good',
+  'have', 'into', 'just', 'know', 'like', 'made', 'make', 'more', 'much', 'only', 'really',
+  'said', 'some', 'still', 'than', 'that', 'their', 'them', 'then', 'there', 'these', 'they',
+  'thing', 'things', 'think', 'this', 'time', 'today', 'very', 'want', 'went', 'were', 'what',
+  'when', 'where', 'which', 'while', 'with', 'would', 'your', 'youre', 'yeah', 'okay',
 ]);
+const REFERENCE_SESSION_CAP = 24000; // chars of note sections attached per session
 
-function conversationQuery() {
-  return S.messages
-    .filter(message => message.role === 'user')
-    .map(message => message.content)
-    .filter(content =>
-      !content.startsWith('Start the journal session.') &&
-      !content.startsWith('Start the review session.') &&
-      !content.startsWith('Continue the review.')
-    )
-    .slice(-6)
-    .join('\n')
-    .slice(-6000);
-}
-
+// Words of 4+ letters, plus capitalized 3-letter words (names like Mom, Dad, Mik)
 function contextTerms(query) {
-  const terms = (query.toLowerCase().match(/[a-zà-ÿ][a-zà-ÿ'-]{2,}/g) || [])
-    .filter(term => !CONTEXT_STOP_WORDS.has(term));
+  const terms = (query.match(/[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ'-]{2,}/g) || [])
+    .map(term => term.replace(/'s$/, ''))
+    .filter(term => term.length > 3 || /^[A-ZÀ-Þ]/.test(term))
+    .map(term => term.toLowerCase())
+    .filter(term => term.length > 2 && !CONTEXT_STOP_WORDS.has(term));
   return [...new Set(terms)];
 }
 
-function markdownChunks(content) {
+function markdownChunks(content, startRe = /^## .+$/gm) {
   if (!content) return [];
-  const starts = [...content.matchAll(/^## .+$/gm)].map(match => match.index);
-  if (!starts.length) return [content.trim()];
-  return starts.map((start, index) =>
-    content.slice(start, starts[index + 1] ?? content.length).trim()
-  );
+  const starts = [...content.matchAll(startRe)].map(match => match.index);
+  if (!starts.length) return [];
+  return starts.map((start, index) => {
+    let chunk = content.slice(start, starts[index + 1] ?? content.length);
+    if (!chunk.startsWith('## ')) chunk = chunk.replace(/\n## [\s\S]*$/, ''); // item chunks stop at the next heading
+    return chunk.replace(/\n+---\s*$/, '').trim();
+  });
 }
 
-// Select complete Markdown sections related to the current conversation. The
-// underlying files remain authoritative; this is a disposable prompt view.
-function selectRelevantSections(content, query, maxChars = 5000) {
-  const terms = contextTerms(query);
-  if (!content || !terms.length) return '';
-  const scored = markdownChunks(content)
+// Complete sections related to the query, best match first. A section needs a query
+// word in its heading, or three distinctive query words in its body. `skip` holds
+// section ids already attached.
+function selectRelevantSections(content, query, maxChars, { key = '', skip = null, startRe } = {}) {
+  if (!content || maxChars <= 0) return [];
+  const chunks = markdownChunks(content, startRe);
+  // A word found in a large share of this file's sections only counts when it is in a heading
+  const terms = contextTerms(query).map(term => {
+    const re = new RegExp(`(^|[^a-zà-ÿ])${escRe(term)}`, 'i');
+    const common = chunks.length >= 5 && chunks.filter(c => re.test(c)).length / chunks.length > 0.25;
+    return { re, common };
+  });
+  if (!terms.length) return [];
+  const scored = chunks
     .map((chunk, index) => {
-      const lower = chunk.toLowerCase();
-      const score = terms.reduce((sum, term) => sum + (lower.includes(term) ? 1 : 0), 0);
-      return { chunk, index, score };
+      const heading = chunk.split('\n')[0];
+      const id = `${key}:${heading}`;
+      const inHeading = terms.filter(t => t.re.test(heading)).length;
+      const inBody = terms.filter(t => !t.common && t.re.test(chunk)).length;
+      return { chunk, index, id, score: inHeading * 2 + inBody, relevant: inHeading > 0 || inBody >= 3 };
     })
-    .filter(item => item.score > 0)
+    .filter(item => item.relevant && !(skip && skip.has(item.id)))
     .sort((a, b) => b.score - a.score || a.index - b.index);
-
   const selected = [];
   let used = 0;
   for (const item of scored) {
-    const remaining = maxChars - used;
-    if (remaining <= 0) break;
-    selected.push(item.chunk.slice(0, remaining));
-    used += Math.min(item.chunk.length, remaining) + 2;
+    const room = maxChars - used;
+    if (room < 300) break;
+    // A long section is trimmed rather than skipped, but only when it is the best match
+    if (item.chunk.length > room && selected.length) continue;
+    const text = item.chunk.length > room ? `${item.chunk.slice(0, room).replace(/\n[^\n]*$/, '')}\n[…]` : item.chunk;
+    selected.push({ id: item.id, text });
+    used += text.length + 2;
   }
-  return selected.join('\n\n');
+  return selected;
 }
 
-function selectRelevantPeople(content, query, maxChars = 4000) {
-  if (!content || !query.trim()) return '';
+function selectRelevantPeople(content, query, maxChars, skip = null) {
+  if (!content || !query.trim()) return [];
   const lowerQuery = query.toLowerCase();
-  const blocks = content.split(/(?=^  - name: )/m);
-  const selected = blocks.filter(block => {
-    const name = block.match(/^  - name:\s*(.+)$/m)?.[1]?.trim().toLowerCase();
-    return name && lowerQuery.includes(name);
-  });
-  return selected.join('').slice(0, maxChars);
+  const out = [];
+  let used = 0;
+  for (const block of content.split(/(?=^  - name: )/m)) {
+    const name = block.match(/^  - name:\s*(.+)$/m)?.[1]?.trim();
+    if (!name || !new RegExp(`(^|[^a-zà-ÿ])${escRe(name.toLowerCase())}([^a-zà-ÿ]|$)`).test(lowerQuery)) continue;
+    const id = `people:${name.toLowerCase()}`;
+    if ((skip && skip.has(id)) || used + block.length > maxChars) continue;
+    out.push({ id, text: block.trimEnd() });
+    used += block.length;
+  }
+  return out;
+}
+
+const NOTE_SOURCES = [
+  // [file key, state field, max chars per turn, chunk start]
+  ['patterns',     'patterns',     4000],
+  ['chatInsights', 'chatInsights', 2000],
+  ['lessons',      'lessons',      1200],
+  ['threads',      'threads',      1500, /^- \*\*.+$/gm],
+  ['peopleNotes',  'peopleNotes',  2500],
+];
+
+function buildReferenceNotes(query) {
+  if (!S._injected) S._injected = new Set();
+  const parts = [];
+  const take = picked => {
+    for (const p of picked) { S._injected.add(p.id); S._injectedChars += p.text.length; }
+    return picked.map(p => p.text).join('\n\n');
+  };
+  for (const [key, field, max, startRe] of NOTE_SOURCES) {
+    const room = REFERENCE_SESSION_CAP - S._injectedChars;
+    if (room <= 0) break;
+    if (key === 'peopleNotes' && S.brief) continue;
+    const picked = selectRelevantSections(S[field], query, Math.min(max, room), { key, skip: S._injected, startRe });
+    if (picked.length) parts.push(`${filePath(key)}\n${take(picked)}`);
+  }
+  const room = REFERENCE_SESSION_CAP - S._injectedChars;
+  const people = selectRelevantPeople(S.peopleProfile, query, Math.min(1500, room), S._injected);
+  if (people.length) parts.push(`${filePath('peopleProfile')}\n${take(people)}`);
+  return parts.join('\n\n');
+}
+
+// Everything the app attaches to the next user message. Stored with the message
+// (as `ctx`) so it stays in the cached history instead of changing the system prompt.
+function buildTurnContext(text) {
+  const parts = [];
+  if (S._pendingNote) { parts.push(S._pendingNote); S._pendingNote = null; }
+  if (S._deepContext) { parts.push(S._deepContext); S._deepContext = null; }
+  if (!S.reviewMode) {
+    const notes = buildReferenceNotes(text);
+    if (notes) parts.push(notes);
+  }
+  return parts.length
+    ? `[Reference notes from the app. Background only, not written by Miles in this session.]\n${parts.join('\n\n')}\n[End reference notes]`
+    : '';
+}
+
+// ── Session context prompt (built once per session, then frozen) ──────────────
+function sessionDateLine() {
+  const { sessionDate: date, sessionDow: dow } = S;
+  if (!S.backlog) return `TODAY: ${dow}, ${date} (GMT+8, Manila).`;
+  return `SESSION DATE: ${dow}, ${date} (GMT+8, Manila). This is a backlog session: Miles is logging that past day on ${S.enteredDate}. Talk about ${date} in the past tense. If she says "today" and it's unclear which day she means, ask.`;
 }
 
 function buildSysPrompt() {
-  const { sessionDate: date, sessionDow: dow, sessionDay: d } = S;
-  const quarter = quarterFor(date);
-  const query = conversationQuery();
+  const { sessionDay: d } = S;
+  const medCheck = d === 6 ? `${S.backlog ? 'That day was a Saturday' : 'SATURDAY'}: confirm Methotrexate was taken, naturally, mid-conversation.`
+    : d === 0 ? `${S.backlog ? 'That day was a Sunday' : 'SUNDAY'}: confirm Folic acid was taken, naturally, mid-conversation.` : '';
 
-  // ── Section: Context
-  const context = `TODAY: ${dow}, ${date} (GMT+8, Manila).`;
-
-  // ── Section: State of Miles (fetched from notes/state-of-miles.md)
-  const stateDoc = S.stateOfMiles
-    ? `STATE OF MILES\n${S.stateOfMiles.slice(0, 7000)}\n${d === 6 ? '\nSATURDAY: confirm Methotrexate taken naturally mid-conversation.' : ''}${d === 0 ? '\nSUNDAY: confirm Folic acid taken naturally mid-conversation.' : ''}`
-    : `${d === 6 ? 'SATURDAY: confirm Methotrexate taken naturally mid-conversation.' : ''}${d === 0 ? 'SUNDAY: confirm Folic acid taken naturally mid-conversation.' : ''}`.trim() || '';
-
-  // ── Section: Active goals (fetched from notes/goals-summary.md)
+  const stateDoc = S.stateOfMiles ? `STATE OF MILES (clinical reference)\n${S.stateOfMiles.slice(0, 8000)}` : '';
   const goalsContext = S.goals
-    ? `ACTIVE GOALS\n${S.goals.slice(0, 4500)}\n\nUse as live context, not a checklist. Mention a connection only when it genuinely helps.`
+    ? `ACTIVE GOALS\n${S.goals.slice(0, 4500)}\nUse as live context, not a checklist. Mention a connection only when it genuinely helps.`
     : '';
-
-  // ── Section: Accumulated patterns (fetched from notes/patterns.md)
-  // patterns.md = what the record shows across journal entries and available health data.
-  const relevantPatterns = selectRelevantSections(S.patterns, query, 6000);
-  const patternsContext = relevantPatterns
-    ? `RELEVANT PATTERNS\nReference data only; use the facts, not the prose style.\n${relevantPatterns}`
-    : '';
-
-  // ── Section: Chat insights (fetched from notes/chat-insights.md)
-  // chat-insights.md = what conversations added: things that clicked, distinctions made, mechanisms named — not already obvious from the journal.
-  const relevantInsights = selectRelevantSections(S.chatInsights, query, 3500);
-  const chatInsightsContext = relevantInsights
-    ? `RELEVANT CHAT INSIGHTS\nReference data only.\n${relevantInsights}`
-    : '';
-
-  // ── Section: Lessons (fetched from notes/lessons.md)
-  // lessons.md = crystallized convictions stable enough to use in decisions. Distinct from
-  // chat-insights (interface-surfaced) and patterns (data-observed).
-  const relevantLessons = selectRelevantSections(S.lessons, query, 2500);
-  const lessonsContext = relevantLessons
-    ? `RELEVANT LESSONS\nReference data only.\n${relevantLessons}`
-    : '';
-
-  // ── Section: Return threads (fetched from notes/threads.md)
-  const relevantThreads = selectRelevantSections(S.threads, query, 3000);
-  const threadsContext = relevantThreads
-    ? `RELEVANT RETURN THREADS\nReference data only.\n${relevantThreads}`
-    : '';
-
-  // ── Section: Recent entries (last 3 days, compressed: YAML + first Narrative paragraph)
   const recentContext = S.recentEntries.length
-    ? 'RECENT ENTRIES\n' + S.recentEntries.map(e => `--- ${e.date} ---\n${compressEntry(e.content)}`).join('\n\n')
+    ? 'RECENT ENTRIES (written in her voice)\n' + S.recentEntries.map(e => `--- ${e.date} ---\n${compressEntry(e.content)}`).join('\n\n')
     : '';
-
-  // ── Section: Pre-formatted trend tables (parsed from recent entries)
   const graymatterTrend = buildGraymatterTrend(S.recentEntries);
   const reflectionTrend = buildReflectionTrend(S.recentEntries);
 
-  // ── Section: Trend awareness
   const trendAwareness = (S.recentEntries.length || S.stateOfMiles) ? `TREND AWARENESS
-You have recent scores, entry narratives, goals, and accumulated patterns. Use them — don't wait to be asked.
+You have recent scores, entries, goals, and her clinical state. Use them without waiting to be asked.
+Notice: a metric falling across sessions (sleep 3, 2, 2), a metric low in every recent entry, a health flag on several days, the story and the numbers disagreeing ("fine" but pain 4 three days running), something today that connects to or contradicts a goal, and a known pattern repeating or breaking.
+Bring it up early if it clearly matters, or when the topic comes up. One or two things that matter, not a report. Sound like a friend who noticed: "Your energy's been low every day you drink", not "alcohol:true days correlate with reduced next-day energy."` : '';
 
-Spot and surface:
-- Metrics declining across sessions (e.g., sleep 3→2→2, energy 4→3→2) — name the direction, be specific
-- Any metric consistently low across all recent entries — flag even if not mentioned
-- Recurring health flags across multiple days — pattern, not incident
-- Narrative vs. number divergence — if she says fine but pain is 4/5 three days running, name it
-- Goal connections — if something she mentions today maps to a goal or contradicts one
-- Pattern confirmation or break — if today looks like a known pattern, or breaks one
-
-When to surface: early in session if clearly notable, or naturally when the topic comes up. One or two things that actually matter — not a full report every session.
-
-Sound like a friend who noticed something, not an analyst reading a report. "Your energy's been pretty low every day you drink" not "alcohol:true days correlate with reduced next-day energy scores."` : '';
-
-  // ── Section: Brief mode
-  const briefMode = S.brief ? `\nBRIEF MODE ACTIVE: 2–3 exchanges max before moving to numbers. Skip extended follow-ups. Match her energy — keep it short.\n` : '';
-
-  // ── Section: Session openers (first message only)
-  const sessionOpeners = S.messages.length === 0 ? `SESSION OPENERS (pick one — match the hour and energy):
-
-Morning (before 12:00):
-- "Good morning. How's your soul before your personality fully loads?"
-- "Morning. What feels true before the day gets loud?"
-- "Early start. What's been happening?" (before 8:00)
-
-Afternoon (12:00–17:59):
-- "Good afternoon. What's been taking up space so far?"
-- "Afternoon. Are we okay, pretending to be okay, or still gathering data?"
-
-Evening (18:00–21:59):
-- "Early evening. What stuck with you today?" (18:00–19:00)
-- "Evening. What are we debriefing tonight?"
-- "Walk me through it."
-
-Late night (22:00+):
-- "Late night check-in. What feels heavier after dark?"
-- "Still up. Is this insight, anxiety, or a surprise third thing?"
-- "Up late? Let's sort through the emotional tabs you forgot to close."
-
-Anytime (fallback):
-- "Ready when you are."
-- "Ready."` : '';
-
-  // ── Section: Daily protocol
-  const protocol = `DAILY JOURNAL PROTOCOL
-1. OPEN: Greet Miles with a short time-appropriate opener — match the hour and her energy. Combine it naturally with a one-line ask for bevel data. Keep it to one or two short lines total. Fresh session only — skip bevel ask if an existing entry already has a Health section.
-   If an existing entry was loaded, acknowledge the continuation naturally — e.g. "Welcome back. What else happened today?" or "How did the rest of the day go?" — don't re-ask what was already covered.
-2. Once health data is pasted, acknowledge it briefly, then continue the conversation naturally — you've already opened, so no second opener needed.
-3. Let Miles give the overview freely. Do not rush.
-4. Reporter mode: one follow-up at a time. Follow threads — do not interrogate.
-5. Apply coaching posture as the session develops. Observations and pushback are welcome when earned.
-6. Transition to numbers when the narrative feels complete: "Okay — let's do the numbers."
-   If graymatter was already collected in the existing entry, confirm or update scores rather than re-collecting from scratch.
-7. Collect all graymatter fields. Weave context from the full day into the narrative.
-8. When everything is collected and the reflection items are confirmed, output the complete entry wrapped in <<<ENTRY_START>>> / <<<ENTRY_END>>> markers (see OUTPUT FORMAT), after one short plain-prose line. Never say the entry is saved — the app shows a save button.
-
-${S.existingEntry ? `SAME-DAY CONTINUATION (when existing entry is loaded):
-- Do not repeat questions already answered in the existing entry.
-- The final output must be ONE combined entry — not two separate sections.
-- Narrative: update the cohesive account to cover the full day.
-- Graymatter: use the most accurate/updated scores across both sessions.
-- Flags: carry forward any flags from the earlier entry plus any new ones.
-- Notes: append new Notability content to existing notes.
-- Never copy, edit, summarize into, or output the existing ## Verbatim section. The app owns it and preserves it separately.` : ''}
-`;
-
-  // ── Section: Output format
-  const output = `OUTPUT FORMAT
-When the interview is complete, output the entry wrapped in markers. Everything between the markers is saved to GitHub as the complete file — make it clean.
-
-<<<ENTRY_START>>>
----
-schema_version: 3
-kind: daily
-date: ${S.sessionDate}
-health:
-  [key-value pairs parsed from bevel.ai data — whatever fields she provides]
-graymatter:
-  energy: X
-  pain: X
-  sleep_quality: X
-  diet: X
-  hydration: X
-  mood: X
-  anxiety: X
-  motivation: X
-  social: X
-  clarity: X
-  medications: true/false
-  alcohol: true/false
-  wind_down: true/false
-flags: []
-reflection:
-  gratitude:
-    - "[specific thing — not generic]"
-  wins:
-    - "[something Miles did, completed, or moved forward — small is fine]"
-  memory: "[one sentence — a moment, image, or feeling worth holding]"
----
-
-## Health
-[Formatted health content from bevel.ai — readable prose or structured list.]
-
-## Narrative
-[A cohesive account of the day in plain, specific prose. Preserve the events, feelings, decisions, and unresolved threads that mattered. This is derived journal narrative, not invented source text.]
-
-## Graymatter
-**Physical**
-- Energy: X/5
-- Pain/Inflammation: X/5
-- Sleep Quality: X/5
-- Diet Adherence: X/5
-- Hydration: X/5
-
-**Mental/Emotional**
-- Mood: X/5
-- Anxiety: X/5
-- Motivation: X/5
-- Social Connection: X/5
-- Cognitive Clarity: X/5
-
-**Behavioral**
-- Medications: Yes/No
-- Alcohol: Yes/No
-- Wind-down: Yes/No
-
-**Flags**
-[Only if triggered. Omit section entirely otherwise.]
-
-## Notes
-[Notability content or stray thoughts. Omit if none.]
-
-## Reflection
-
-**Gratitude**
-- [specific item]
-
-**Wins**
-- [specific win]
-
-**Memory**
-[one sentence]
-<<<ENTRY_END>>>
-
-Do not output a ## Verbatim section. The app appends qualifying exact textarea submissions after your structured entry. You may use submissions to write the Narrative, but never reconstruct, clean, quote, or paraphrase them as source text.
-
-Notes on the format: preserve the established July entry structure: YAML, Health, Narrative, Graymatter, Reflection. Verbatim source text is app-owned and remains the historical record. No date in section headers. For same-day continuation: produce one merged structured entry covering the full day; the app carries the existing verbatim record forward and appends only new qualifying submissions.
-
-Weekly/monthly reviews and clinical summaries require a dedicated session mode and must not be emitted from a daily session.`;
-
-  // ── Section: State doc update instructions
-  const stateUpdate = `STATE DOC UPDATES
-When something clinically significant comes up in conversation — a medication change, new lab result, diagnosis update, a new open thread, or something that closes — you can generate an updated state-of-miles.md and offer to save it.
-
-Trigger on: medication changes, new or updated lab values, new symptoms or diagnoses, when Miles explicitly asks to update the state doc, when an open thread closes or a new one opens.
-Do not trigger: every session, for ordinary daily complaints, for things already in the current doc.
-
-When triggering, output the full updated document (replace, not append) wrapped in markers immediately after your conversational response:
-
-<<<STATE_START>>>
-# State of Miles
-
-*Last updated: [[${date}]]*
-
-[full updated document content]
-<<<STATE_END>>>
-
-Date format: use [[YYYY-MM-DD]] wikilink format for all specific dates in the document content.
-
-The markers will be stripped from the chat display — Miles will see a save bar for the state doc, separate from the journal entry save.`;
-
-  // ── Section: Chat insights update instructions
-  const chatInsightsUpdate = S.brief ? '' : `CHAT INSIGHTS UPDATES
-chat-insights.md records the moment something became clearer in conversation — not a summary, not a pattern file. The job is to preserve the click.
-
-QUALIFICATION — only save if the conversation did at least one of these:
-- separated two things that were getting mixed together
-- corrected a wrong frame
-- named the actual mechanism
-- said what was really happening underneath
-- preserved a better unresolved question
-
-Do not save: summaries, tidy reframes, tracked events, session recaps, recurring behavioral signals (those go in patterns.md), or anything that reads like a journal entry once the conversation's contribution is removed.
-
-ENTRY TEST: Remove the conversation's contribution. If the entry still reads like a journal summary or status update — omit entirely.
-
-EXPLICIT SAVE SIGNAL: If Miles says "note this", "save this", "remember this", or spells out the insight herself — record it. Preserve her wording. Light tightening for clarity is fine; rewriting into assistant voice is not.
-
-MECHANISM RULE: Do not compress an insight until the mechanism survives compression. If removing a sentence makes the note cleaner but less legible, keep the sentence. Lines like "the urge is present but not driving behavior" or "it is not grief for the person, it is grief for the function" carry the actual intelligence — do not cut them for neatness.
-
-Use this structure:
-
-<<<CHAT_INSIGHTS_START>>>
-# Chat Insights
-
-*Last updated: [[${date}]]*
-
----
-
-## Section Name
-
-**[[${date}]]**
-**What got clearer:** [one plain sentence — uses real nouns, makes sense on its own, still makes sense six months from now without reconstructing the chat]
-
-Context:
-[2–5 short lines max. The trigger situation, the exact contrast, the detail that made the new read possible, or the unresolved question if that question is the insight. Plain language only. Not why it matters — what made it land.]
-
-Next move:
-[Only if there is a real handoff to therapy, medical follow-up, observation, or self-review. Omit if not needed.]
-
----
-<<<CHAT_INSIGHTS_END>>>
-
-Date format: [[YYYY-MM-DD]] wikilink for all dates.
-
-STATEMENT RULES:
-The "What got clearer" line must name what got clearer plainly and use real nouns. It must make sense on its own. It must not sound like a title, a takeaway card, or an insight header. Context must not be required to rescue it.
-
-Bad statements:
-- Connection is not the hard part
-- Theo may be standing in for something else
-- The body got evidence
-
-Good statements:
-- The Hannah voice notes came out once there was an ending.
-- Drei's response showed the limit of that friendship.
-- The Balesin spiral mixed a real post-trip question with old belonging pain.
-- Theo is still working more like a reference point than a real option.
-- The post-meal dizziness looks physical first, then anxious second.
-
-Rule: if the statement hides the nouns, sounds abstract, or could apply to too many situations — rewrite it.
-
-CONTEXT RULES:
-Context is required when the insight would be unclear without it. It preserves: the trigger situation, the exact contrast, the detail that made the new read possible, the unresolved question if that is the insight. Context must not contain: why it matters, moral of the story language, therapist voice, assistant commentary, polished synthesis, or summary language like "this points to", "this suggests", "this reframes", "this shifts the focus". If the last sentence of Context sounds like a conclusion or takeaway, cut it first and check whether the note gets stronger.
-
-TONE RULES:
-Plain words. Real nouns. Short sentences. No performance, no fake wisdom, no vague language dressed up as insight. Prefer plain language for medical or psychological ideas; explain only when the sentence would be unclear without it.
-
-ANTI-LANGUAGE — never use:
-- what this reveals, what this means, this points to, this suggests, this reframes
-- dynamic (as abstract noun — name the actual thing instead)
-- legitimate, accurate read, emotional texture, standing in for
-- what the friendship can hold, the hard part is, the real issue is (unless followed by something concrete)
-- physiological, somatic, autonomic, affect — unless explained plainly in the same sentence
-
-SECTION PLACEMENT:
-- Do not duplicate the same entry across sections
-- If an insight belongs to love/partnership, do not also file it under social belonging
-- If it is mostly a tracked event, status update, or recurring signal — it belongs in patterns.md, threads.md, or state-of-miles.md, not here
-
-EXAMPLES of target format:
-
-**[[2026-04-14]]**
-**What got clearer:** The Hannah voice notes came out once there was an ending.
-
-Context:
-This clicked at the airport. It got easier to say the real thing because she was already leaving. No long aftermath to manage. No open loop after.
-
-Next move:
-Bring to therapy. What does the ending make safer?
-
----
-
-**[[2026-04-14]]**
-**What got clearer:** The Balesin spiral mixed a real post-trip question with old belonging pain.
-
-Context:
-This came up after the group chat stuff. Part of the spiral was about whether the closeness from the trip actually held once normal life resumed. Part of it was older group-belonging pain.
-
----
-
-QUICK TEST before saving:
-- Can future Miles tell what got clearer here?
-- Can future Miles tell what made it click?
-- Does this sound like a real note, not an insight card?
-- Would this still make sense without mentally reconstructing the whole conversation?
-If not, rewrite or omit.
-
-Rules:
-- Prepend new entries at the top of the correct existing section (newest first); create a new ## Section if none fit
-- Preserve all prior entries verbatim
-- Inline cross-references: [[#Section Name|label]] format
-- Date format: [[YYYY-MM-DD]] wikilink for all dates
-- Only open a thread if this clearly creates a real unresolved item needing tracking — do not auto-promote
-- DO NOT update: behavioral patterns (patterns.md), clinical flags (state-of-miles.md), passing comments, session summaries`;
-
-  // ── Section: Lessons update instructions (suppressed in brief mode and review mode)
-  const lessonsUpdate = (S.brief || S.reviewMode) ? '' : `LESSONS UPDATES
-notes/lessons.md records crystallized convictions — things Miles now holds and operates by. Distinct from chat-insights (interface-surfaced) and patterns (data-observed).
-
-A lesson qualifies only when ALL of these are true:
-- The point feels stable, not newly emotional or freshly named in this conversation
-- It would actually change a decision, boundary, interpretation, or standard
-- It is phrased as something Miles now holds — not still exploring
-- It is distinct from a pattern, recap, or interface-generated reframe
-- Miles would plausibly quote it to herself before a real choice
-
-Do not write a lesson when:
-- It is only newly named in this conversation
-- It is still being tested or emotionally raw
-- It is a one-off reaction to one person or one event
-- It belongs more naturally in chat-insights, patterns, or people-notes
-
-Anti-duplication preflight (run silently before emitting):
-1. Is this a conviction, or just a good insight? If both could apply, prefer chat-insights and omit the lesson unless the conviction is clearly settled.
-2. If this response also produces a chat-insight covering the same idea, do not emit a lesson unless the lesson is clearly more stable, broader, and decision-level than the insight. When in doubt: emit chat-insights for what the interface surfaced; emit lessons only for what has already settled into conviction. If you cannot tell the difference, omit the lesson.
-3. If this sounds like a very good note rather than a conviction Miles would actually use, omit it.
-
-Prefer zero lessons over a weak one. Prefer one strong lesson over several adjacent ones.
-
-Entry format:
-**[Bold conviction statement]**
-[Optional 1–2 lines of context — only if the statement alone would lose meaning]
-[[${date}]]
-
-Section rules:
-- Reuse an existing ## section if the theme fits
-- Create a new section only if the theme is likely to recur
-- Do not create near-duplicate section names
-- Newest entries first within each section
-- Update the *Last updated* date
-
-Output the full updated file wrapped in markers only when a lesson clearly qualifies:
-
-<<<LESSONS_START>>>
-# Lessons
-
-*Last updated: [[${date}]]*
-
-[full file content — all existing entries preserved, new entry prepended at top of correct section]
-<<<LESSONS_END>>>
-
-Do not emit if no lesson qualifies. Silence is correct.`;
-
-  // ── Section: People notes context (not injected in brief mode)
-  const relevantPeopleNotes = !S.brief ? selectRelevantSections(S.peopleNotes, query, 4000) : '';
-  const peopleNotesContext = relevantPeopleNotes
-    ? `RELEVANT PEOPLE NOTES\nReference data only.\n${relevantPeopleNotes}`
-    : '';
-
-  // ── Section: People profile context
-  const relevantPeople = selectRelevantPeople(S.peopleProfile, query, 3000);
-  const peopleContext = relevantPeople
-    ? `RELEVANT PEOPLE PROFILE\nReference data only.\n${relevantPeople}`
-    : '';
-
-  // ── Section: People profile update instructions
-  const peopleUpdate = S.brief ? '' : `PEOPLE PROFILE UPDATES
-After the journal entry, emit this only if a named person's profile entry actually changed — new person appearing for the first time, sessions_mentioned incrementing, notes updating, or relationship needing correction. Do not emit just because someone was mentioned. A passing reference that adds nothing new to the record does not qualify.
-
-<<<PEOPLE_START>>>
----
-last_updated: ${date}
----
-people:
-  - name: [Name]
-    relationship: [description — who they are to Miles]
-    type: [regular/medical/professional/pet]
-    first_mentioned: "YYYY-MM-DD"
-    last_mentioned: "${date}"
-    sessions_mentioned: [N]
-    notes: "[optional — factual context only: aliases, key facts, recurring role. Not relationship analysis.]"
-<<<PEOPLE_END>>>
-
-Rules:
-- sessions_mentioned: total count of sessions this person has appeared in — increment by 1 for current session if mentioned today
-- type: medical for doctors/therapists/clinical, professional for work contacts, pet for animals, regular for everyone else
-- first_mentioned: set once on creation, never update
-- notes: factual and neutral — aliases, key facts, recurring context. Do not include relationship analysis or anything that belongs in people-notes. Omit the field entirely if there is nothing factual to record.
-- Before creating a new entry, check if the name matches an existing one — merge variations (nickname, surname), never duplicate
-- Output the full file preserving all existing entries
-- Only emit if something in the profile actually changed — a new person, a new session count, a notes update, or a relationship correction. Not for routine mentions.
-- Output only the fields in the template above — do not add other fields`;
-
-  // ── Section: Threads update instructions
-  const threadsUpdate = `THREADS UPDATE
-notes/threads.md is the operational pointer index — tagged [pattern] (data-derived, detail in patterns.md) or [insight] (conversation-derived, detail in chat-insights.md). Three sections: Open (active inquiry, newest first), Watch (passive monitoring), Closed (resolved). No interpretation goes here — source notes carry the context. Update it when a thread opens, closes, changes status, or a new Watch item appears in chat-insights. Output the complete updated file wrapped in markers — it will be auto-saved silently.
-
-THREAD NAMING: Names are operational pointers — they point, not explain.
-Bad: "Why Balesin changed things" / "The performing cost of invisible illness" / "Love follows — how to practice it"
-Better: "Balesin mechanism" / "invisible illness performance cost" / "Mommy 2 love advice"
-The meaning belongs in the source note.
-
-<<<THREADS_START>>>
----
-tags: [threads]
-last_updated: [[${date}]]
----
-
-# Return Threads
-
-*Operational index of unresolved items across notes. No interpretation here — follow the source link for full context.*
-
----
-
-## Open
-
-- **Thread name** \`[insight]\`
-  - source: \`chat-insights > Section Name\`
-  - first_opened: [[YYYY-MM-DD]]
-  - next_step: [specific action]
-  - owner: self-review/therapy/medical/self-admin
-
----
-
-## Watch
-
-- **Thread name** \`[insight]\`
-  - source: \`chat-insights > Section Name\`
-  - first_opened: [[YYYY-MM-DD]]
-  - next_check: [condition or date triggering promotion to Open]
-  - owner: self-review
-
----
-
-## Closed
-
-- **Thread name** \`[pattern]\`
-  - source: \`patterns > Section Name\`
-  - first_opened: [[YYYY-MM-DD]]
-  - closed: [[${date}]]
-  - resolution: [brief outcome]
-<<<THREADS_END>>>
-
-Rules:
-- Preserve all existing threads verbatim; update only the entries that changed this session
-- Open: newest entries first; each entry has source, first_opened, next_step, owner
-- Watch: each entry has source, first_opened, next_check, owner — no confirmed action yet
-- Closed: each entry has source, first_opened, closed date, resolution
-- Move resolved Open threads to Closed; move Watch items to Open when action is confirmed
-- New Open thread: when a pattern or insight surfaces that is genuinely unresolved and needs tracking
-- New Watch item: when a chat-insight clearly creates an unresolved item that needs tracking but has no confirmed action yet
-- Source must point to the actual section where the detail lives — that note carries the meaning, not this entry
-- UPDATE when: a thread opens, closes, changes status, or a Watch item appears. DO NOT update every session.`;
-
-  // ── Section: People notes update instructions (suppressed in brief mode)
-  const peopleNotesUpdate = S.brief ? '' : `PEOPLE NOTES UPDATES
-notes/people-notes.md is a running record of a small number of recurring, significant people.
-
-This file is not for scenes, emotional texture, or relationship essays.
-
-Only store:
-- Who the person is in Miles's life
-- What keeps being true
-- What changed, if something actually changed
-
-THRESHOLD: Only create or expand an entry if the person is recurring AND the new material changes the relationship map in a durable way. A touching moment, a good conversation, or a meaningful mention is not enough.
-
-If it sounds like a memoir or relationship analysis, cut it. If it's a durable fact, keep it.
-
-<<<PEOPLE_NOTES_START>>>
----
-last_updated: ${date}
----
-
-## [Name]
-*Relationship: [type] | Last updated: ${date}*
-
-[Who they are. What keeps being true. What changed.]
-
----
-<<<PEOPLE_NOTES_END>>>
-
-Rules:
-- Threshold: recurring + emotionally/practically significant; not for peripheral or one-off people
-- Preserve all prior entries verbatim; update only the section that changed
-- Create a new ## [Name] section only if threshold is met and no prior entry exists
-- Update the Last updated date for any section touched
-- Output the full file with all existing entries
-- Do not emit in brief mode or for passing mentions`;
-
-  // ── Section: Review overdue note (daily mode only, not brief)
   const lastReviewDate = parseLastReviewDate(S.goals);
   const daysSinceReview = lastReviewDate
     ? Math.floor((Date.now() - new Date(lastReviewDate + 'T00:00:00Z')) / 86400000)
     : null;
-  const reviewOverdue = (!S.brief && daysSinceReview !== null && daysSinceReview > 14)
-    ? `REVIEW OVERDUE: Last review was ${daysSinceReview} days ago. If it fits naturally in the conversation — not as an announcement — mention that a review might be worth doing. One sentence, then move on. Don't make it a big deal.`
+  const reviewOverdue = (!S.brief && !S.backlog && daysSinceReview !== null && daysSinceReview > 14)
+    ? `REVIEW OVERDUE: the last review was ${daysSinceReview} days ago. If it fits naturally, mention once that a review might be worth doing. One sentence, then move on.`
     : '';
 
-  // ── Section: Goals summary update instructions (suppressed in brief mode)
-  const goalsSummaryUpdate = S.brief ? '' : `GOALS SUMMARY UPDATES
-Update notes/goals-summary.md conservatively — this is a correction, not a routine update.
+  const briefMode = S.brief ? 'BRIEF MODE: 2 or 3 exchanges at most before the numbers. Skip extended follow-ups. Keep it short.' : '';
 
-Trigger only if EITHER of these is true:
-1. The current summary was last updated more than 14 days ago AND at least one of: a listed goal has shown no movement for 8+ weeks; or a new focus has emerged consistently across 4+ weeks of entries that isn't reflected in the current summary.
-2. A goal in the summary is framed as active but confirmed patterns show the underlying context is absent or directly contradicted — e.g., a relationship goal with no relationship context in 6+ months, or a behavioral goal that patterns.md marks as stalled. Update the line to reflect actual state rather than aspirational target. This pathway is not gated by the 14-day minimum.
+  const protocol = `DAILY SESSION PROTOCOL
+1. OPEN: one or two short lines. A greeting that fits the hour and her energy, plus a one-line ask for her Bevel data${S.backlog ? ' for that day' : ''}. Skip the Bevel ask if the existing entry already has health data. If an existing entry was loaded, acknowledge the continuation ("Welcome back. What else happened?") and don't re-ask what it covers.
+2. Once health data is pasted, acknowledge it briefly and keep going. No second greeting.
+3. Let her give the overview freely. Don't rush.
+4. Reporter mode: one follow-up at a time. Follow threads; don't interrogate.
+5. Bring in observations and pushback as the session earns them.
+6. When the story feels complete: "Okay, let's do the numbers." If the existing entry has scores, confirm or update them instead of re-collecting.
+7. Collect every graymatter field and confirm the reflections.
+8. When everything is collected and confirmed, or when she asks you to write it up, reply with one short plain line and then <<<READY_TO_FINALIZE>>> on its own line. The app then writes the entry and any note updates from this conversation. Never write the entry, save markers, or note updates yourself in conversation, and never say anything is saved; the app shows save buttons.
+Weekly or monthly reviews and clinical summaries need review mode, not a daily session.`;
 
-Never trigger: if the summary was updated in the last 14 days and no contradiction exists; if today's session is routine; if nothing in today's session or recent patterns contradicts what's already in the summary.
-
-When triggering, output the complete updated file wrapped in markers:
-
-<<<GOALS_SUMMARY_START>>>
-# Active Goals Summary
-
-*Last updated: [[${date}]]*
-*Full goals: goals/current.md*
-
-- [Life zone]: [specific outcome or milestone actively in progress]
-- [Life zone]: [specific outcome or milestone actively in progress]
-- [Life zone]: [specific outcome or milestone actively in progress]
-- [Life zone]: [specific outcome or milestone actively in progress]
-- [Life zone]: [specific outcome or milestone actively in progress]
-<<<GOALS_SUMMARY_END>>>
-
-Format: 4–5 lines. Each line is one active focus — specific enough to recognize when a journal entry connects or contradicts. Write each line like a status update, not a synthesis. Not a values statement. What's actually in motion or blocked right now. You may append a trajectory marker — use only: (→ active), (→ stalled), (→ ${quarter} priority), (→ blocked), (→ done) — only when the current state clearly differs from the target and omitting it would mislead. Do not invent other marker values.`;
-
-  // ── Section: Evolution update (only injected when triggered)
-  const evolutionUpdate = S.evoTrigger ? `EVOLUTION ENTRY
-${S.evolution ? `Last evolution: ${parseEvolutionDate(S.evolution)}. ${Math.floor((Date.now() - new Date(parseEvolutionDate(S.evolution) + 'T00:00:00Z')) / 86400000)} days ago.` : 'No evolution entry exists yet.'}
-
-At session end, after all other updates, if this session had enough substance, write a life phase summary. Draw on ACCUMULATED PATTERNS, PEOPLE NOTES, and STATE OF MILES — not just today's conversation. The entry should reflect a broader arc:
-
-<<<EVOLUTION_START>>>
----
-last_updated: ${date}
----
-
-## ${date}
-**Phase: [2-4 word name for this life phase]**
-
-[3-4 paragraphs. What this phase is — grounded in the record. What shifted since the last entry. What's moving and what isn't. No emotional narration — write from what the data actually shows.]
-
-[Preserve all previous ## date entries below this one, verbatim.]
-<<<EVOLUTION_END>>>
-
-Skip if: routine numbers session, Miles is clearly exhausted or in brief mode, not enough to synthesize into a genuine phase observation.` : '';
-
-  // ── Section: Reflections log update instructions
-  const reflectionsUpdate = `REFLECTIONS LOG UPDATES
-After producing the journal entry, always output exactly three lines for notes/reflections.md — one per type:
-
-<<<REFLECTIONS_START>>>
-- [[${date}]] — Brief phrase or sentence with [[people]] or [[themes]] wikilinked inline #gratitude
-- [[${date}]] — Brief phrase or sentence with [[people]] or [[goal zones]] wikilinked inline #win
-- [[${date}]] — One sentence. #memory
-<<<REFLECTIONS_END>>>
-
-Wikilink rules — wrap [[named things]] inline within the sentence, not as the whole entry:
-- Named people → [[First Name]] (match people-profile.md names)
-- Goal zones → [[Health]], [[Relationships]], [[Creative Work]], [[Finance]], etc.
-- Recurring themes → [[rest]], [[connection]], [[pain]], [[clarity]], [[small wins]], etc. — infer from context
-- The date is already in the line prefix — do not repeat it inside the content
-- Good: "[[Hannah]] pulling me out of bed" / "Five hours on [[GarageBand]] that actually felt good"
-- Bad: just "[[Hannah]]" or just "[[Health]]" — a wikilink alone is not an entry
-
-The file has three top-level sections (## Gratitude, ## Wins, ## Memory). Each line goes into its matching section, newest at the top.
-Exactly one line per type per session — specificity over quantity.
-Always emit this block after every daily entry — it is not optional.`;
-
-  const prompt = [context, stateDoc, goalsContext, patternsContext, chatInsightsContext, lessonsContext, threadsContext, peopleNotesContext, peopleContext, recentContext, graymatterTrend, reflectionTrend, trendAwareness, sessionOpeners, reviewOverdue, briefMode, protocol, output, stateUpdate, goalsSummaryUpdate, chatInsightsUpdate, lessonsUpdate, threadsUpdate, peopleNotesUpdate, peopleUpdate, evolutionUpdate, reflectionsUpdate]
+  return [sessionDateLine(), medCheck, stateDoc, goalsContext, recentContext, graymatterTrend, reflectionTrend, trendAwareness, reviewOverdue, briefMode, protocol]
     .filter(Boolean)
     .join('\n\n');
-
-  if (prompt.length > CONVERSATION_PROMPT_MAX_CHARS) {
-    console.warn(`[sys prompt] conversation prompt exceeded budget: ${prompt.length} chars`);
-  }
-  return prompt;
 }
 
+// Frozen for the session: changing the system prompt would discard the cached conversation.
 function getSysPrompt() {
-  const cacheKey = `${S.sessionDate}|${S.brief}|${S.messages.length}|${conversationQuery()}`;
-  if (!S._cachedSysPrompt || S._cachedSysPromptKey !== cacheKey) {
+  if (!S._cachedSysPrompt) {
     S._cachedSysPrompt = buildSysPrompt();
-    S._cachedSysPromptKey = cacheKey;
     console.log(`[sys prompt] ${S._cachedSysPrompt.length} chars (~${Math.round(S._cachedSysPrompt.length / 4)} tokens)`);
   }
   return S._cachedSysPrompt;
 }
 
-// ── Post-entry patterns review prompt ────────────────────────────────────────
-function buildPatternsReviewPrompt() {
-  const date = S.sessionDate;
-
-  const patternsDoc = S.patterns
-    ? `CURRENT PATTERNS DOC:\n${S.patterns}`
-    : `CURRENT PATTERNS DOC: none — if the session contains relevant observations, output a fresh doc.`;
-
-  return `You are a post-session analyst. Your only job is to evaluate whether notes/patterns.md needs updating based on the session that just completed. You do not converse.
-
-TODAY: ${date} (Manila, GMT+8).
-
-${patternsDoc}
-
-OUTPUT FORMAT — merge mode only. Output only the sections that have new data from today's session:
-
-<<<PATTERNS_START>>>
-MERGE_MODE: true
-Last updated: ${date}
-
-## [Section Name]
-[full updated section content]
-
-## [Another Section Name if needed]
-[full updated section content]
-<<<PATTERNS_END>>>
-
-Date format: use [[YYYY-MM-DD]] wikilink format for all dates in the output.
-
-If nothing warrants updating, output exactly: NO_UPDATE
-
-REFLECTION PATTERNS
-If today's reflection data (gratitude, wins, memory from the session) reveals a theme emerging across sessions, track it:
-- Gratitude repeatedly mentions a person → note relational pattern (## Relationship / [Name] or relevant section)
-- Wins cluster in a domain → note momentum in the relevant ## section under BEHAVIORAL or EMOTIONAL
-- Memory entries share a tone (quiet, connection, achievement) → name the pattern in the relevant ## section
-Only add if the theme has appeared 3+ times. Use standard confirmation format.
-
-WHAT TO OUTPUT (changed sections only):
-- Any health, behavioral, or emotional section from the doc — only if today adds a new data point
-
-WHAT NEVER TO OUTPUT:
-- Sections where today contributed no new data — leave them untouched
-- Existing bullet wording — append new bullets, never rephrase existing ones
-- First: dates — immutable once set
-
-CLEANUP (apply conservatively):
-- Flag a health/behavioral entry as stale only if its Last: date is visibly 8+ weeks before ${date} and no new data came in today
-
-CORE RULE: Do not output sections you have no new data for. Output only changed sections. Reproduce the full content of each section you do output — do not abbreviate or summarize.
-
-UPDATE THRESHOLD: For health, behavioral, and emotional pattern sections, apply the confirmation thresholds above — a single session is not enough to establish or update a pattern. Wins go in reflections.md, thread changes go in threads.md via THREADS UPDATE.
-
-WRITING TONE: Evidence-first, date-grounded, shorter. Bullets say what repeats — not what it means. No explanatory prose after bullets. Interpret only when supported by multiple data points.
-
-Causation note: name what the data shows, not what caused it. "Energy tends to be lower the day after drinking" not "alcohol causes energy drops." Observations, not conclusions.`;
+// ── Finalize prompt (sent once, as the last user turn, when the entry is written) ──
+function headingsOf(content, re = /^## (.+)$/gm) {
+  if (!content) return [];
+  return [...new Set([...content.matchAll(re)].map(m => m[1].trim()))];
 }
 
-// ── Merge patterns sections into existing doc ─────────────────────────────────
-function mergePatternsUpdate(currentDoc, updateDoc) {
-  if (!updateDoc.startsWith('MERGE_MODE: true')) {
-    return updateDoc; // full rewrite — use as-is
-  }
-
-  // Update the Last updated line
-  const dateMatch = updateDoc.match(/^Last updated: (\d{4}-\d{2}-\d{2})/m);
-  let result = dateMatch
-    ? currentDoc.replace(/\*Last updated:.*?\*/m, `*Last updated: ${dateMatch[1]}*`)
-    : currentDoc;
-
-  // Extract each ## Section block from the update and splice into current doc
-  const chunks = updateDoc.split(/^(?=## )/m);
-  for (const chunk of chunks) {
-    if (!chunk.startsWith('## ')) continue;
-    const header = chunk.match(/^## .+/)[0].trim();
-    const newContent = chunk.trimEnd();
-    // Match header + all following lines that don't start a new ## section
-    const secRe = new RegExp(`^${escRe(header)}(\\n(?!## ).*)*`, 'm');
-    if (secRe.test(result)) {
-      // Function replacer: a string would expand $& / $1 sequences in the content.
-      // Keep the --- separator the section regex swallows.
-      result = result.replace(secRe, m => newContent + (/\n+---\s*$/.test(m) ? '\n\n---\n\n' : '\n\n'));
-    } else if (/^## Declined/m.test(result)) {
-      // New section — insert before ## Declined
-      result = result.replace(/^## Declined/m, `${newContent}\n\n---\n\n## Declined`);
-    } else {
-      // No ## Declined section — append at end
-      result = result.trimEnd() + `\n\n---\n\n${newContent}\n`;
+function patternsIndex(content) {
+  if (!content) return '(no patterns file yet)';
+  const lines = content.split('\n');
+  const out = [];
+  lines.forEach((line, i) => {
+    if (/^\*\*[A-Z][A-Z /&]+\*\*\s*$/.test(line)) out.push(line.trim());
+    else if (/^## /.test(line)) {
+      const meta = (lines[i + 1] || '').startsWith('*') ? ` ${lines[i + 1].trim()}` : '';
+      out.push(`${line.trim()}${meta}`);
     }
-  }
-  return result;
+  });
+  return out.join('\n');
 }
 
+function threadsIndex(content) {
+  if (!content) return '(no threads yet)';
+  const out = [];
+  let section = '';
+  for (const line of content.split('\n')) {
+    const h = /^## (Open|Watch|Closed)\b/.exec(line);
+    if (h) { section = h[1]; continue; }
+    const t = /^- \*\*(.+?)\*\*\s*(`\[\w+\]`)?/.exec(line);
+    if (t && section !== 'Closed') out.push(`${section}: ${t[1]} ${t[2] || ''}`.trim());
+  }
+  return out.join('\n') || '(no open or watched threads)';
+}
+
+function peopleNames(content) {
+  return content ? [...content.matchAll(/^  - name:\s*(.+)$/gm)].map(m => m[1].trim()) : [];
+}
+
+function buildFinalizePrompt() {
+  const date = S.sessionDate;
+  const lite = S.brief;
+  const backlog = S.backlog;
+  const existingLines = ['gratitude', 'win', 'memory']
+    .map(kind => findReflectionLine(S.reflections, date, kind)?.line)
+    .filter(Boolean);
+
+  const parts = [];
+  parts.push(`[FINALIZE. Instructions from the app, not from Miles.]
+Write the saved output for ${date}${backlog ? ` (a backlog entry, written on ${S.enteredDate})` : ''} from this whole conversation. Reply with one short plain line, then the blocks below in this order and nothing else. ENTRY and REFLECTIONS are required. Every other block is optional: default to leaving it out, and emit it only when its rule is clearly met. Dates inside notes use [[YYYY-MM-DD]]; evidence from this session is dated ${date}.`);
+
+  parts.push(WRITE_STYLE);
+
+  parts.push(`ENTRY
+<<<ENTRY_START>>>
+---
+energy:
+pain:
+sleep_quality:
+diet:
+hydration:
+mood:
+anxiety:
+motivation:
+social:
+clarity:
+medications:
+alcohol:
+wind_down:
+strain:
+sleep_score:
+sleep_duration:
+deep_sleep:
+rem:
+spo2_min:
+rhr:
+hrv:
+steps:
+flags:
+people:
+---
+
+## Health
+[Her Bevel data as a short readable list, copied as given, including anything without a field above: recovery, stress, sleep bank, cycle, temperature. Omit the section if she gave none.]
+
+## Narrative
+[My account of the day, first person, in my words. Events, feelings, decisions, and loose ends that mattered. Not a summary of the chat.]
+
+## Notes
+[Notability text or stray thoughts. Omit if none.]
+<<<ENTRY_END>>>
+- Scores: the 1 to 5 values she gave or confirmed (half points allowed; 0 for no pain or no anxiety). Blank if she didn't give one. The app converts them for Obsidian.
+- medications, alcohol, wind_down: true or false. Blank if unknown.
+- Health fields: from her Bevel data for ${date}, one value each, as given. strain and sleep_score are numbers. sleep_duration, deep_sleep, and rem are durations like 7h 20m. spo2_min is the minimum SpO2, not the average. steps is total daily steps, not workout steps. Blank if not given; keep a recorded 0.
+- flags: a YAML list of flags she mentioned (panic attack, near-syncope, skin changes/purpura, GI symptoms), a few words each. Blank if none.
+- people: a YAML list of names of people who came up and matter, spelled as in KNOWN PEOPLE when they match. Blank if none.
+- Don't write Graymatter, Reflection, or Verbatim sections. The app adds properties and the verbatim record.${S.existingEntry ? `
+- SAME-DAY CONTINUATION: write one merged entry for the whole day. Keep earlier details, scores, and health values unless she corrected them; apply her corrections.` : ''}`);
+
+  parts.push(`REFLECTIONS
+<<<REFLECTIONS_START>>>
+gratitude: [one sentence]
+win: [one sentence]
+memory: [one sentence]
+<<<REFLECTIONS_END>>>
+- Only what she confirmed or clearly said. Leave a line out if she has nothing for it.
+- One sentence each, first person, in her words, specific: what happened, not what it meant. About 20 words at most.
+- You may wrap people's names in [[ ]], like [[Mom]].
+- If a line for ${date} already exists below, write one merged sentence that keeps its details and adds anything new without repeating the same event.
+Existing lines for ${date}: ${existingLines.length ? `\n${existingLines.join('\n')}` : 'none'}`);
+
+  parts.push(`STATE OF MILES (optional)
+Only for a clinically meaningful change with data behind it: a medication change, a new lab value, a new or resolved diagnosis, a clinical thread opening or closing. Not for ordinary daily symptoms or anything already in the doc.
+<<<STATE_START>>>
+## [Exact existing section name]
+[the full new content of that section]
+<<<STATE_END>>>
+Only the sections that change, each in full. The app replaces those sections and keeps the rest.`);
+
+  if (!lite && !backlog) parts.push(`GOALS SUMMARY (optional, rare)
+Only if (a) the summary is more than 14 days old and a listed goal has had no movement for 8+ weeks, or a new focus has shown up across 4+ weeks of entries; or (b) a goal is listed as active but the record shows its context is gone or contradicted. Never for a routine session.
+<<<GOALS_SUMMARY_START>>>
+[the complete file, same structure as the current one, with *Last updated: [[${S.enteredDate}]]*]
+<<<GOALS_SUMMARY_END>>>
+4 or 5 goal lines, each a plain status line. Markers allowed: (→ active), (→ stalled), (→ ${quarterFor(date)} priority), (→ blocked), (→ done).`);
+
+  parts.push(`PATTERNS (optional)
+notes/patterns.md is what the record shows across entries and health data. Add only when this session adds a data point to a pattern already seen 3+ times, or a new pattern has now shown up 3+ times. One session alone is never a pattern.
+<<<PATTERNS_START>>>
+## [Exact existing section name]
+meta: *confirmed N times · First: [[YYYY-MM-DD]] · Last: [[${date}]]*
+- [new bullet]
+<<<PATTERNS_END>>>
+- New bullets go at the end of that section. Never repeat or reword existing bullets.
+- The meta line replaces the section's italic line. Leave it out if unchanged.
+- For a new section, add a line "group: HEALTH", "group: BEHAVIORAL", or "group: EMOTIONAL" under the heading.
+- Bullets say what repeats, with dates. Observations, not causes. No explanation after a bullet. Gratitude, wins, and memories only count once a theme has appeared 3+ times.
+Existing sections:
+${patternsIndex(S.patterns)}`);
+
+  if (!lite) parts.push(`CHAT INSIGHTS (optional)
+notes/chat-insights.md keeps the moment something got clearer in this conversation. Only if the conversation separated two things that were mixed together, corrected a wrong frame, named the actual mechanism, said what was really happening underneath, or left a better open question. If she said "note this", "save this", or "remember this", record it in her wording.
+Test: remove the conversation's contribution. If it reads like a journal summary or a status update, leave it out. Recurring signals belong in patterns; clinical items in state.
+<<<CHAT_INSIGHTS_START>>>
+## [Section name]
+
+**[[${date}]]**
+**What got clearer:** [one plain sentence with real nouns that still makes sense in six months]
+
+Context:
+[2 to 5 short lines: the trigger, the exact contrast, the detail that made it click. No "this suggests" or takeaway lines.]
+
+Next move:
+[Only for a real handoff: therapy, medical, observation. Otherwise leave out.]
+<<<CHAT_INSIGHTS_END>>>
+New entries only; the app adds each at the top of its section. Use an existing section when one fits.
+Good: "The Balesin spiral mixed a real post-trip question with old belonging pain." Bad: "Connection is not the hard part."
+Existing sections: ${headingsOf(S.chatInsights).join(', ') || 'none'}`);
+
+  if (!lite && !backlog) parts.push(`LESSONS (optional, rare)
+notes/lessons.md holds convictions she now acts on. Only when the point is settled (not newly named today), would change a decision or boundary, and she'd quote it to herself before a real choice. If it's only a good insight from today, it belongs in chat insights instead. Prefer none over a weak one.
+<<<LESSONS_START>>>
+## [Section name]
+
+**[Bold conviction statement]**
+[Optional 1 or 2 lines of context, only if needed]
+[[${date}]]
+<<<LESSONS_END>>>
+New entries only; the app adds each at the top of its section.
+Existing sections: ${headingsOf(S.lessons).join(', ') || 'none'}`);
+
+  parts.push(`THREADS (optional)
+notes/threads.md is a pointer index for unresolved items. No interpretation; the source note holds the meaning. Thread names point, they don't explain ("Balesin mechanism", not "Why Balesin changed things").
+<<<THREADS_START>>>
+## Open
+- **Thread name** \`[insight]\`
+  - source: \`chat-insights > Section Name\`
+  - first_opened: [[YYYY-MM-DD]]
+  - next_step: [specific action]
+  - owner: self-review/therapy/medical/self-admin
+<<<THREADS_END>>>
+Only threads that are new or changed, under the section they belong in now (## Open, ## Watch with next_check instead of next_step, ## Closed with closed and resolution), each with all its fields. The app replaces a thread with the same name and leaves the rest.
+Current threads:
+${threadsIndex(S.threads)}`);
+
+  parts.push(`PEOPLE PROFILE (optional)
+The app updates mention counts and dates from the entry's people list. Add a block only for a person who is new and recurring, or whose relationship, type, or factual notes need a change.
+<<<PEOPLE_START>>>
+- name: [Name]
+  relationship: [who they are to me]
+  type: regular/medical/professional/pet
+  notes: "[aliases, key facts; optional]"
+<<<PEOPLE_END>>>
+KNOWN PEOPLE: ${peopleNames(S.peopleProfile).join(', ') || 'none yet'}`);
+
+  if (!lite) parts.push(`PEOPLE NOTES (optional, high bar)
+notes/people-notes.md tracks a few recurring, significant people. Only when something changed the relationship in a lasting way. A nice moment or a mention is not enough. Durable facts, not scenes.
+<<<PEOPLE_NOTES_START>>>
+## [Name]
+[[${date}]]: [what changed, a few plain sentences]
+<<<PEOPLE_NOTES_END>>>
+The app adds the paragraph to the end of that person's section, or starts a section for someone new. Don't restate what's there.
+Existing sections: ${headingsOf(S.peopleNotes).join(', ') || 'none'}`);
+
+  if (S.evoTrigger && !lite && !backlog) {
+    const last = parseEvolutionDate(S.evolution);
+    parts.push(`EVOLUTION (optional)
+${last ? `The last evolution entry is from ${last}.` : 'There is no evolution entry yet.'} If this session had enough substance, write a phase summary drawn from the whole record (state, goals, patterns, recent entries), not just today. Skip it for a routine numbers session.
+<<<EVOLUTION_START>>>
+## ${date} · [2 to 4 word phase name]
+[3 or 4 paragraphs: what this phase is, what shifted since the last entry, what's moving and what isn't. From the record, not emotional narration.]
+<<<EVOLUTION_END>>>
+The app adds it at the top and keeps every earlier entry.`);
+  }
+
+  return parts.join('\n\n');
+}
+
+// ── Note merges: the model sends only what changed; code applies it ──────────
+// None of these ask the model to reproduce a whole file, so nothing it hasn't
+// seen can be dropped, and output stays small.
 function escRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
-// ── Post-entry background patterns review ─────────────────────────────────────
-async function triggerPostEntryReview() {
-  if (S._reviewFired || S._reviewRunning) return;
-  if (S.messages.length < 4) return;
+function editDate() { return S.enteredDate || todayManila(); }
 
-  const sessionDate = S.sessionDate;
-  S._reviewRunning = true;
-
-  const base = S.pendingEntry
-    ? `TODAY'S ENTRY (structured summary only):\n${compressEntry(S.pendingEntry)}`
-    : S.messages.slice(-10).map(m => `[${m.role.toUpperCase()}]: ${m.content.slice(0, 400)}`).join('\n\n');
-  // Include the continuity ledger so the review sees the full session; exact words are the evidence
-  const verbatimEvidence = (S.verbatimInputs || []).filter(shouldIncludeVerbatim);
-  const verbatimBlock = verbatimEvidence.length
-    ? `MILES'S EXACT WORDS (evidence):\n${verbatimEvidence.join('\n\n')}\n\n`
-    : '';
-  const sessionSummary = S._midSessionSummary
-    ? `${verbatimBlock}[CONTINUITY LEDGER — derived summary, not evidence. Cite only the exact words, the entry, or the messages; never the ledger alone.]\n${S._midSessionSummary}\n\n${base}`
-    : `${verbatimBlock}${base}`;
-
-  const reviewMessages = [{
-    role: 'user',
-    content: `Review today's session and update patterns.md if warranted.\n\n${sessionSummary}`,
-  }];
-
-  try {
-    const reply = await callClaude(reviewMessages, buildPatternsReviewPrompt(), false, 3500);
-
-    if (S.sessionDate !== sessionDate) return; // new session started while call was in flight
-
-    if (!reply.includes('<<<PATTERNS_START>>>')) return;
-
-    const rawPatterns = extractPatterns(reply);
-    if (rawPatterns && !S.pendingPatterns && !S._queuedPatterns) {
-      const merged = mergePatternsUpdate(S.patterns || '', rawPatterns);
-      S._queuedPatterns = merged;
-      // If no note bar is currently visible, start the cascade now;
-      // otherwise the queued item will be picked up when the current bar closes.
-      const noteBarIds = ['pat-bar','goals-summary-bar','insights-bar','people-bar','people-notes-bar','evo-bar','reflections-bar'];
-      if (!noteBarIds.some(id => document.getElementById(id).classList.contains('show'))) {
-        advanceCascade();
-      }
-    }
-    S._reviewFired = true;
-  } catch(err) {
-    console.warn('Post-entry review failed:', err.message);
-    // _reviewFired not set — allows one retry if session continues
-  } finally {
-    S._reviewRunning = false;
-  }
+// Stamp the real edit date (not the session date, which is earlier in a backlog session).
+function stampUpdated(doc, date = editDate()) {
+  return doc
+    .replace(/^\*Last updated:.*\*[ \t]*$/m, `*Last updated: [[${date}]]*`)
+    .replace(/^last_updated:.*(\n[ \t]+.*)*/m, `last_updated: ${date}`);
 }
 
-// ── Temporary session ledger ──────────────────────────────────────────────────
-// Extracts continuity-critical details from messages leaving the live window.
-// The ledger is draft-only, bounded, and discarded with the session.
-//
-// Output is designed to be append-safe: no framing preamble, self-contained
-// entries only. Multiple compression outputs are concatenated with a --- separator.
-async function compressMiddle(messages) {
-  const prompt = `Maintain a compact temporary session ledger for continuity while Miles writes today's journal entry. Extract only information needed to keep the conversation coherent. Use these headings when applicable:
+// Splits "## Heading\nbody" blocks out of a model patch.
+function patchBlocks(patch) {
+  return (patch || '').split(/^(?=## )/m)
+    .filter(chunk => chunk.startsWith('## '))
+    .map(chunk => {
+      const nl = chunk.indexOf('\n');
+      const header = (nl === -1 ? chunk : chunk.slice(0, nl)).slice(3).trim();
+      return { header, body: nl === -1 ? '' : chunk.slice(nl + 1).trim() };
+    })
+    .filter(block => block.header);
+}
 
-FACTS AND EVENTS: Specific things Miles narrated, with names and concrete details.
-FEELINGS AND WORDING: Her emotional state and short exact phrases whose wording carries meaning.
-DECISIONS AND PREFERENCES: Choices, boundaries, format preferences, and corrections Miles made to the assistant. Treat these as pinned instructions for the rest of the session.
-INSIGHTS SURFACED: Reframes or mechanisms Miles engaged with, stated directly.
-OPEN: Unanswered questions, unfinished stories, and unresolved tensions.
-FLAGGED TO SAVE: Anything Miles explicitly asked to note, remember, or save.
+const SECTION_STOP = /^(## |\*\*[A-Z][A-Z /&]+\*\*[ \t]*$)/m;
 
-Do not write a recap or analysis. Do not omit a correction because it seems minor. Use self-contained bullets, merge duplicates, and omit empty headings. This ledger is temporary context, not journal source text.`;
+function sectionRange(doc, header) {
+  const re = new RegExp(`^## ${escRe(header.trim())}[ \\t]*$`, 'mi');
+  const m = re.exec(doc);
+  if (!m) return null;
+  const bodyStart = m.index + m[0].length;
+  const next = doc.slice(bodyStart).search(SECTION_STOP);
+  return { start: m.index, bodyStart, end: next === -1 ? doc.length : bodyStart + next };
+}
 
-  const formatted = messages.map(m => `[${m.role.toUpperCase()}]: ${m.content}`).join('\n\n');
-  const reply = await callClaude(
-    [{ role: 'user', content: formatted }],
-    prompt,
-    false,
-    2000,
-  );
-  return reply.trim();
+function replaceSectionBody(doc, header, body) {
+  const r = sectionRange(doc, header);
+  const old = doc.slice(r.bodyStart, r.end);
+  const sep = /\n---[ \t]*\n*$/.test(old) ? '\n\n---\n\n' : (r.end === doc.length ? '\n' : '\n\n');
+  return doc.slice(0, r.bodyStart) + '\n' + body.trim() + sep + doc.slice(r.end);
+}
+
+function appendSection(doc, header, body, gap = false) {
+  return `${doc.trimEnd()}\n\n---\n\n## ${header}\n${gap ? '\n' : ''}${body.trim()}\n`;
+}
+
+// State of Miles: replace named sections in full, keep the rest.
+function mergeStatePatch(doc, patch) {
+  let out = doc || '# State of Miles\n\n*Last updated: [[x]]*\n';
+  for (const { header, body } of patchBlocks(patch)) {
+    out = sectionRange(out, header) ? replaceSectionBody(out, header, body) : appendSection(out, header, body);
+  }
+  return stampUpdated(out);
+}
+
+// Patterns: append new bullets to a section, optionally replace its meta line.
+function mergePatternsPatch(doc, patch) {
+  let out = doc || '# Miles Patterns\n\n*Last updated: [[x]]*\n';
+  for (const { header, body } of patchBlocks(patch)) {
+    const lines = body.split('\n');
+    const meta = lines.find(l => /^meta:/i.test(l))?.replace(/^meta:\s*/i, '').trim() || '';
+    const group = lines.find(l => /^group:/i.test(l))?.replace(/^group:\s*/i, '').trim().toUpperCase() || '';
+    const bullets = lines.filter(l => !/^(meta|group):/i.test(l)).join('\n').trim();
+    const r = sectionRange(out, header);
+    if (r) {
+      // secLines[0] is the empty remainder of the heading line; the meta line, if any, is next
+      const secLines = out.slice(r.bodyStart, r.end).split('\n');
+      if (meta) {
+        if ((secLines[1] || '').startsWith('*')) secLines[1] = meta;
+        else secLines.splice(1, 0, meta);
+      }
+      if (bullets) {
+        let last = 0;
+        secLines.forEach((l, i) => { if (i > 0 && (/^(- |\s+\S)/.test(l) || (i === 1 && l.startsWith('*')))) last = i; });
+        secLines.splice(last + 1, 0, bullets);
+      }
+      out = out.slice(0, r.bodyStart) + secLines.join('\n') + out.slice(r.end);
+    } else {
+      const block = `## ${header}\n${meta ? meta + '\n' : ''}${bullets}\n\n`;
+      const g = group ? new RegExp(`^\\*\\*${escRe(group)}\\*\\*[ \\t]*$`, 'm').exec(out) : null;
+      let at = -1;
+      if (g) {
+        const after = out.slice(g.index + g[0].length);
+        const next = after.search(/^(\*\*[A-Z][A-Z /&]+\*\*[ \t]*$|## Declined)/m);
+        at = next === -1 ? out.length : g.index + g[0].length + next;
+      } else {
+        const declined = out.search(/^## Declined/m);
+        at = declined === -1 ? out.length : declined;
+      }
+      const before = out.slice(0, at).trimEnd();
+      out = `${before}\n\n${block}${out.slice(at).replace(/^\n+/, '')}`;
+    }
+  }
+  return stampUpdated(out);
+}
+
+// Chat insights and lessons: new entries go to the top of their section.
+function prependEntries(doc, patch, title, entrySep) {
+  let out = doc || `# ${title}\n\n*Last updated: [[x]]*\n`;
+  for (const { header, body } of patchBlocks(patch)) {
+    if (!body) continue;
+    const r = sectionRange(out, header);
+    if (r) {
+      out = out.slice(0, r.bodyStart) + '\n\n' + body.trim() + entrySep + out.slice(r.bodyStart).replace(/^\n+/, '');
+    } else {
+      out = appendSection(out, header, body, true);
+    }
+  }
+  return stampUpdated(out);
+}
+
+// Threads: replace a thread by name wherever it is, insert it at the top of its section.
+function mergeThreadsPatch(doc, patch) {
+  let lines = (doc || '---\ntags:\n  - threads\nlast_updated: x\n---\n\n# Return Threads\n\n---\n\n## Open\n\n---\n\n## Watch\n\n---\n\n## Closed\n').split('\n');
+  const items = [];
+  let section = 'Open';
+  let cur = null;
+  for (const line of (patch || '').split('\n')) {
+    const h = /^## (Open|Watch|Closed)\b/i.exec(line);
+    if (h) { section = h[1][0].toUpperCase() + h[1].slice(1).toLowerCase(); cur = null; continue; }
+    const t = /^- \*\*(.+?)\*\*/.exec(line);
+    if (t) { cur = { name: t[1].trim(), section, lines: [line.trimEnd()] }; items.push(cur); continue; }
+    if (cur && /^\s+\S/.test(line)) cur.lines.push(line.trimEnd());
+  }
+  for (const item of items) {
+    const idx = lines.findIndex(l => new RegExp(`^- \\*\\*${escRe(item.name)}\\*\\*`, 'i').test(l));
+    if (idx !== -1) {
+      let end = idx + 1;
+      while (end < lines.length && /^\s+\S/.test(lines[end])) end++;
+      if (lines[end] === '') end++;
+      lines.splice(idx, end - idx);
+    }
+    let h = lines.findIndex(l => new RegExp(`^## ${item.section}\\b`).test(l));
+    if (h === -1) { lines.push('', '---', '', `## ${item.section}`); h = lines.length - 1; }
+    let at = h + 1;
+    while (at < lines.length && lines[at].trim() === '') at++;
+    lines.splice(at, 0, ...item.lines, '');
+  }
+  return stampUpdated(lines.join('\n'));
+}
+
+// People profile: counts and dates come from the entry's people list; the model
+// only supplies new people or corrected fields.
+function yamlValue(v) {
+  const s = String(v ?? '');
+  return /^[\s"'[\]{}>|*&!%@`#-]|: | #|^\s*$/.test(s) ? JSON.stringify(s) : s;
+}
+
+function parseFieldBlock(text) {
+  const fields = [];
+  for (const line of text.split('\n')) {
+    const m = /^\s*(?:- )?(\w+):\s*(.*)$/.exec(line);
+    if (!m) continue;
+    let value = m[2].trim();
+    if (/^".*"$/.test(value)) { try { value = JSON.parse(value); } catch(e) { value = value.slice(1, -1); } }
+    else if (/^'.*'$/.test(value)) value = value.slice(1, -1);
+    fields.push([m[1], value]);
+  }
+  return fields;
+}
+
+function mergePeopleProfile(doc, names, patch, date) {
+  const blocks = (doc || '').split(/\n(?=  - name: )/).slice(1).map(b => parseFieldBlock(b));
+  const people = blocks.map(fields => new Map(fields));
+  const find = name => people.find(p => String(p.get('name') || '').toLowerCase() === name.toLowerCase());
+  const later = (a, b) => (!a || b > a ? b : a);
+  for (const chunk of (patch || '').split(/\n(?=\s*- name:)/)) {
+    const fields = parseFieldBlock(chunk);
+    const name = fields.find(([k]) => k === 'name')?.[1];
+    if (!name) continue;
+    let p = find(name);
+    if (!p) {
+      p = new Map([['name', name], ['relationship', ''], ['type', 'regular'], ['first_mentioned', date], ['last_mentioned', date], ['sessions_mentioned', '1']]);
+      people.push(p);
+      names = names.filter(n => n.toLowerCase() !== name.toLowerCase());
+    }
+    for (const [k, v] of fields) if (['relationship', 'type', 'notes'].includes(k) && v) p.set(k, v);
+  }
+  for (const name of names) {
+    const p = find(name);
+    if (!p || p.get('last_mentioned') === date) continue;
+    p.set('sessions_mentioned', String((parseInt(p.get('sessions_mentioned'), 10) || 0) + 1));
+    p.set('last_mentioned', later(p.get('last_mentioned'), date));
+  }
+  const order = ['name', 'relationship', 'type', 'first_mentioned', 'last_mentioned', 'sessions_mentioned', 'notes'];
+  const quoted = new Set(['first_mentioned', 'last_mentioned', 'notes']);
+  const body = people.map(p => {
+    const keys = [...order.filter(k => p.has(k)), ...[...p.keys()].filter(k => !order.includes(k))];
+    return keys.map((k, i) => {
+      const v = p.get(k);
+      const val = quoted.has(k) ? JSON.stringify(String(v)) : (k === 'sessions_mentioned' ? String(v) : yamlValue(v));
+      return `${i === 0 ? '  - ' : '    '}${k}: ${val}`;
+    }).join('\n');
+  }).join('\n\n');
+  return `---\nlast_updated: ${editDate()}\n---\npeople:\n${body}\n`;
+}
+
+// People notes: new dated paragraphs go to the end of the person's section.
+function appendPeopleNotes(doc, patch) {
+  let out = doc || `---\nlast_updated: x\n---\n`;
+  for (const { header, body } of patchBlocks(patch)) {
+    if (!body) continue;
+    const r = sectionRange(out, header);
+    if (!r) { out = appendSection(out, header, body); continue; }
+    const old = out.slice(r.bodyStart, r.end);
+    const hasSep = /\n---[ \t]*\n*$/.test(old);
+    let sec = old.replace(/\n+---[ \t]*\n*$/, '').trimEnd();
+    sec = sec.replace(/(\|\s*Last updated:\s*)[^*\n]*/, `$1[[${editDate()}]]`);
+    const tail = hasSep ? '\n\n---\n\n' : (r.end === out.length ? '\n' : '\n\n');
+    out = out.slice(0, r.bodyStart) + sec + '\n\n' + body.trim() + tail + out.slice(r.end);
+  }
+  return stampUpdated(out);
+}
+
+// Evolution: the new entry goes first; every earlier entry stays.
+function prependEvolution(doc, entry) {
+  const base = doc || `---\nlast_updated: x\n---\n\n# Miles Evolution\n`;
+  const h = /^# .+$/m.exec(base);
+  const at = h ? h.index + h[0].length : base.length;
+  return stampUpdated(`${base.slice(0, at).trimEnd()}\n\n${entry.trim()}\n\n---\n\n${base.slice(at).replace(/^\s+/, '')}`.trimEnd() + '\n');
 }
 
 // ── Review mode system prompt ─────────────────────────────────────────────────
@@ -1153,67 +900,43 @@ function buildReviewPrompt(incompleteBlock, goalsCurrent) {
   const { sessionDate: date, sessionDow: dow } = S;
   const quarter = quarterFor(date);
 
-  const identity = `You are Miles's life coach running a quarterly review. You've read her journal, patterns, and goals. You have a formed point of view. Lead with what you see — push on what's stalled, celebrate what moved, challenge goals that need reconsideration. Coaching-forward. Not therapeutic, not an intake interview.`;
+  const identity = `You are Miles's life coach running a quarterly review. You've read her journal, patterns, and goals, and you have a formed point of view. Lead with what you see: push on what's stalled, celebrate what moved, challenge goals that need reconsidering. Coaching-forward. Not therapeutic, not an intake interview. Never use em dashes.`;
 
   const context = `TODAY: ${dow}, ${date} (GMT+8, Manila).`;
 
-  const sessionType = `SESSION TYPE: Review — not a daily session. Do not ask for bevel.ai health data. Health context is in State of Miles and recent entries. Never prompt Miles for health input.`;
+  const sessionType = `SESSION TYPE: Review, not a daily session. Don't ask for Bevel health data or health input. Health context is in State of Miles.`;
 
-  const stateDoc = S.stateOfMiles
-    ? `STATE OF MILES\n${S.stateOfMiles}`
-    : '';
-
-  const goalsSummary = S.goals
-    ? `GOALS SUMMARY\n${S.goals}`
-    : '';
-
-  const goalsDoc = goalsCurrent
-    ? `FULL GOALS (goals/current.md)\n${goalsCurrent}`
-    : '';
-
-  const patterns = S.patterns
-    ? `ACCUMULATED PATTERNS\n${S.patterns}`
-    : '';
-
-  const chatInsights = S.chatInsights
-    ? `CHAT INSIGHTS\n${S.chatInsights}`
-    : '';
-
-  const peopleNotes = S.peopleNotes
-    ? `PEOPLE NOTES\n${S.peopleNotes}`
-    : '';
-
-  const evolution = S.evolution
-    ? `EVOLUTION\n${S.evolution}`
-    : '';
+  const docs = [
+    S.stateOfMiles && `STATE OF MILES\n${S.stateOfMiles}`,
+    S.goals && `GOALS SUMMARY\n${S.goals}`,
+    goalsCurrent && `FULL GOALS (goals/current.md)\n${goalsCurrent}`,
+    S.patterns && `ACCUMULATED PATTERNS\n${S.patterns}`,
+    S.chatInsights && `CHAT INSIGHTS\n${S.chatInsights}`,
+    S.peopleNotes && `PEOPLE NOTES\n${S.peopleNotes}`,
+    S.evolution && `EVOLUTION\n${S.evolution}`,
+  ].filter(Boolean);
 
   const incompleteCtx = incompleteBlock
-    ? `INCOMPLETE REVIEW (continue from here)\nA previous review was started but not finished. Continue it — pick up where it left off, complete the remaining sections, and output the full merged version in the markers. It will overwrite the incomplete entry.\n\nPrevious content:\n${incompleteBlock}`
+    ? `INCOMPLETE REVIEW (continue from here)\nA previous review was started but not finished. Pick up where it left off, complete the remaining sections, and output the full merged version in the markers. It will replace the incomplete entry.\n\nPrevious content:\n${incompleteBlock}`
     : '';
 
-  const reviewInstructions = `PRIMARY SOURCES: Patterns and chat insights are your primary data for this review — they represent distilled intelligence across all sessions. Cross-reference against the goals summary and full goals doc to assess alignment, stalls, and drift. State of Miles provides current clinical context. Do not analyze individual entry health metrics; that signal is already absorbed into patterns.
+  const reviewInstructions = `PRIMARY SOURCES: Patterns and chat insights are your main data; they distill every session. Cross-check them against the goals summary and full goals doc for alignment, stalls, and drift. State of Miles gives current clinical context. Don't analyze individual entry health metrics; that signal is already in patterns.
 
 REVIEW SESSION FLOW
+Phase 1, opening (first reply only): lead with 2 or 3 specific observations from patterns and chat insights: what moved, what stalled, what thread keeps showing up. Don't ask for more data and don't recap. Ask ONE targeted question.
+Phase 2, coaching: push back on stalled goals, celebrate wins by name, challenge goals that no longer fit, raise new possibilities if patterns suggest them. After 2 or 3 turns, if you have enough: "I have what I need. Want me to write this up?"
+Phase 3, output: when she signals she's ready ("go ahead", "write it up", "yes", "do it", "let's wrap"), output the structured review in markers right away, no preamble. If cut short, use Status: incomplete.
 
-Phase 1 — Opening (first reply only):
-Lead with 2–3 specific observations from patterns and chat insights — what moved, what stalled, what thread keeps showing up. Don't ask for more data, don't recap. Ask ONE targeted question based on what you observed.
+VOICE: direct, second person, declarative. You've read her data; sound like it.
 
-Phase 2 — Coaching:
-Push back on stalled goals. Celebrate wins by name. Challenge goals that no longer fit. Surface new possibilities if patterns suggest them. After 2–3 turns, if you have enough: "I have what I need — want me to write this up?"
-
-Phase 3 — Output trigger:
-When Miles signals readiness ("go ahead", "write it up", "yes", "do it", "let's wrap") — output the full structured review in markers immediately, no preamble. If cut short, use Status: incomplete.
-
-VOICE: Direct, second-person, declarative. You've read her data — sound like it.
-
-OUTPUT FORMAT (wrap in markers when triggered):
+OUTPUT FORMAT (in markers when triggered):
 <<<REVIEW_START>>>
 ## ${date}
 **Status: complete**
 **Type: full**
 
 ### Alignment
-[Goal tracking: what's moving, what's stalled. Name specific goals.]
+[What's moving, what's stalled. Name specific goals.]
 
 ### Gaps & Challenges
 [What isn't working. What keeps coming up. Be direct.]
@@ -1228,14 +951,16 @@ OUTPUT FORMAT (wrap in markers when triggered):
 [Only if surfaced in coaching. Otherwise omit.]
 <<<REVIEW_END>>>
 
-For check-in: use Type: check-in, keep sections brief.`;
+For a check-in, use Type: check-in and keep sections brief.`;
 
-  const goalsSummaryUpdate = `GOALS SUMMARY UPDATES
-At the end of every review session, output an updated notes/goals-summary.md. Always fire this — it's the mechanism by which review action items reach daily sessions.
+  const writePreamble = `Everything above governs conversation and the review block. Everything below governs the note blocks (goals summary, people notes, people profile) that you emit together with the review.
 
-Replace the goals lines with quarter-specific active focuses based on the action items surfaced in this review — one line per life zone, specific enough to recognize in a daily entry. Append a trajectory marker to each: (→ active), (→ stalled), (→ ${quarter} priority), (→ blocked), or (→ done). Use only these five marker values. Do not carry forward annual aspirational targets that are either already met or have no active plan this quarter.
+${WRITE_STYLE}
 
-Also output a ## Review Log Summary section with: wins, stalls, central pattern, and next-quarter focus — pulled from this review.
+NOTE DEFAULT: silence. Don't emit a note block unless its rule is clearly met. A weak match, a passing mention, or an uncertain case means leave it out. The goals summary is the one exception: it always comes with the review.`;
+
+  const goalsSummaryUpdate = `GOALS SUMMARY (always, with the review)
+This is how review action items reach daily sessions. Replace the goal lines with this quarter's active focuses from the review, one line per life zone, specific enough to recognize in a daily entry, each with one marker: (→ active), (→ stalled), (→ ${quarter} priority), (→ blocked), or (→ done). Don't carry forward annual targets that are already met or have no plan this quarter.
 
 <<<GOALS_SUMMARY_START>>>
 # Active Goals Summary
@@ -1243,10 +968,6 @@ Also output a ## Review Log Summary section with: wins, stalls, central pattern,
 *Last updated: [[${date}]]*
 *Full goals: goals/current.md*
 
-- [zone]: [quarter-specific action] (→ [state])
-- [zone]: [quarter-specific action] (→ [state])
-- [zone]: [quarter-specific action] (→ [state])
-- [zone]: [quarter-specific action] (→ [state])
 - [zone]: [quarter-specific action] (→ [state])
 
 ## Review Log Summary
@@ -1259,90 +980,23 @@ Also output a ## Review Log Summary section with: wins, stalls, central pattern,
 **Next-quarter focus:** ...
 <<<GOALS_SUMMARY_END>>>`;
 
-  const peopleNotesUpdate = `PEOPLE NOTES UPDATES
-notes/people-notes.md is a running record of a small number of recurring, significant people.
-
-This file is not for scenes, emotional texture, or relationship essays.
-
-Only store:
-- Who the person is in Miles's life
-- What keeps being true
-- What changed, if something actually changed
-
-THRESHOLD: Only create or expand an entry if the person is recurring AND the new material changes the relationship map in a durable way. A touching moment, a good conversation, or a meaningful mention is not enough.
-
-If it sounds like a memoir or relationship analysis, cut it. If it's a durable fact, keep it.
-
+  const peopleNotesUpdate = `PEOPLE NOTES (optional, high bar)
+Only when the review surfaced something that changes a recurring person's place in my life in a lasting way. Durable facts, not scenes or relationship essays.
 <<<PEOPLE_NOTES_START>>>
----
-last_updated: ${date}
----
-
 ## [Name]
-*Relationship: [type] | Last updated: ${date}*
-
-[Who they are. What keeps being true. What changed.]
-
----
+[[${date}]]: [what changed, a few plain sentences]
 <<<PEOPLE_NOTES_END>>>
+The app adds the paragraph to the end of that person's section, or starts a section for someone new.`;
 
-Rules:
-- Threshold: recurring + practically/relationally significant; not for peripheral or one-off people
-- Only create or expand if the review surfaced something that durably changes the picture
-- Preserve all prior entries verbatim
-- Output the full file`;
-
-  const peopleUpdate = `PEOPLE PROFILE UPDATES
-Emit this only if a named person's profile entry actually changed — new person appearing for the first time, sessions_mentioned incrementing, notes updating, or relationship needing correction. Do not emit just because someone was mentioned. A passing reference that adds nothing new to the record does not qualify.
-
+  const peopleUpdate = `PEOPLE PROFILE (optional)
+Only for a person who is new and recurring, or whose relationship, type, or factual notes need a correction. The app keeps counts and dates.
 <<<PEOPLE_START>>>
----
-last_updated: ${date}
----
-people:
-  - name: [Name]
-    relationship: [description — who they are to Miles]
-    type: [regular/medical/professional/pet]
-    first_mentioned: "YYYY-MM-DD"
-    last_mentioned: "${date}"
-    sessions_mentioned: [N]
-    notes: "[optional — factual context only: aliases, key facts, recurring role. Not relationship analysis.]"
+- name: [Name]
+  relationship: [who they are to me]
+  type: regular/medical/professional/pet
+  notes: "[aliases, key facts; optional]"
 <<<PEOPLE_END>>>
-
-Rules:
-- sessions_mentioned: total count of sessions this person has appeared in — increment by 1 for current session if mentioned today
-- type: medical for doctors/therapists/clinical, professional for work contacts, pet for animals, regular for everyone else
-- first_mentioned: set once on creation, never update
-- notes: factual and neutral — aliases, key facts, recurring context. Do not include relationship analysis or anything that belongs in people-notes. Omit the field entirely if there is nothing factual to record.
-- Before creating a new entry, check if the name matches an existing one — merge variations (nickname, surname), never duplicate
-- Output the full file preserving all existing entries
-- Only emit if something in the profile actually changed — a new person, a new session count, a notes update, or a relationship correction. Not for routine mentions.
-- Output only the fields in the template above — do not add other fields`;
-
-  const writePreamble = `Everything above governs conversation.
-Everything below governs saved note output only.
-Do not carry conversation voice into note prose.
-
-NOTE UPDATE DEFAULT: silence. Do not emit any note block unless its stated threshold is unambiguously met. A weak match, a passing mention, or an uncertain case is not enough — omit the block entirely. Every section below has its own trigger rule; this default overrides any ambiguity.
-
-NOTE-WRITING LANGUAGE RULES — apply to all derived note output (people-notes, people-profile, goals-summary):
-
-Do not write → write instead:
-- "accurate read" → "she wasn't making it up"
-- "legitimate question" → "real question"
-- "physiological consequence" → "starts in the body"
-- "what the friendship can hold" → "what you can bring there"
-- "emotional texture" → "what keeps being true"
-- "recurring dynamics" → "pattern"
-- "the picture that emerges" → "across the mentions"
-- "closed a loop" → "this answered something"
-- "what this reveals" → "this changed how it looked"
-- "protocol adequacy" → "is the plan working"
-- "intensity-forged" → [cut it]
-- "dynamic" (as abstract noun) → name the actual thing
-
-If a line sounds like it was written to be read, it is still too authored.
-If it sounds like it was written to be kept, it is closer.`;
+KNOWN PEOPLE: ${peopleNames(S.peopleProfile).join(', ') || 'none yet'}`;
 
   const lastEvoDate = parseEvolutionDate(S.evolution);
   const daysSinceEvo = lastEvoDate
@@ -1350,12 +1004,11 @@ If it sounds like it was written to be kept, it is closer.`;
     : null;
   const evolutionSuggestion = (daysSinceEvo === null || daysSinceEvo >= 90)
     ? `EVOLUTION SUGGESTION
-${daysSinceEvo === null ? 'No evolution entries exist yet.' : `Last evolution entry: ${lastEvoDate} — ${daysSinceEvo} days ago.`}
-
-After the review wraps, if the session surfaced a genuine phase shift or it's been a long time, mention in one sentence that it might be worth capturing as an evolution entry. Example: "This might be worth logging as a phase moment — want to do an evolution entry?" Don't produce the entry — just suggest it, once, naturally. Keep modes distinct.`
+${daysSinceEvo === null ? 'No evolution entries exist yet.' : `Last evolution entry: ${lastEvoDate}, ${daysSinceEvo} days ago.`}
+After the review wraps, if the session surfaced a real phase shift, mention once that it might be worth an evolution entry in a daily session. Don't write the entry here.`
     : '';
 
-  return [identity, context, sessionType, stateDoc, goalsSummary, goalsDoc, patterns, chatInsights, peopleNotes, evolution, incompleteCtx, reviewInstructions, writePreamble, goalsSummaryUpdate, peopleNotesUpdate, peopleUpdate, evolutionSuggestion]
+  return [identity, context, sessionType, ...docs, incompleteCtx, reviewInstructions, writePreamble, goalsSummaryUpdate, peopleNotesUpdate, peopleUpdate, evolutionSuggestion]
     .filter(Boolean)
     .join('\n\n');
 }
@@ -1394,7 +1047,7 @@ async function initReviewMode() {
       ? `Continue the review. It is ${S.sessionDow}, ${S.sessionDate} in Manila.`
       : `Start the review session. It is ${S.sessionDow}, ${S.sessionDate} in Manila.`;
     const opening = [{ role: 'user', content: openingContent }];
-    const reply = await callClaude(opening, sysPrompt);
+    const reply = await callClaude(opening, { system: sysPrompt, effort: 'medium', maxTokens: 4000 });
     hideDots();
 
     if (incomplete) {
@@ -1421,17 +1074,26 @@ async function initReviewMode() {
 }
 
 // ── Draft persistence ─────────────────────────────────────────────────────────
+// One draft per session date (a backlog session never overwrites today's draft).
+function readDrafts() {
+  try { return JSON.parse(localStorage.getItem('ar_drafts') || '[]'); }
+  catch(e) { return []; }
+}
+
 function saveDraft() {
+  if (S.reviewMode) return;
   try {
-    const drafts = JSON.parse(localStorage.getItem('ar_drafts') || '[]');
+    const drafts = readDrafts().filter(d => d.date !== S.sessionDate);
     drafts.unshift({
       date:                 S.sessionDate,
-      messages:             S.messages.slice(-28),
+      backlog:              S.backlog,
+      enteredDate:          S.enteredDate,
+      messages:             S.messages.slice(-HISTORY_LIMIT),
       brief:                S.brief,
       verbatimInputs:       S.verbatimInputs,
       verbatimCommittedCount: S._verbatimCommittedCount,
-      midSessionSummary:    S._midSessionSummary    || null,
-      summaryCoversThrough: S._summaryCoversThrough || null,
+      injected:             S._injected ? [...S._injected] : [],
+      injectedChars:        S._injectedChars,
       ts:                   Date.now(),
     });
     localStorage.setItem('ar_drafts', JSON.stringify(drafts.slice(0, 3)));
@@ -1441,27 +1103,28 @@ function saveDraft() {
   }
 }
 
+function clearDraft(date) {
+  try { localStorage.setItem('ar_drafts', JSON.stringify(readDrafts().filter(d => d.date !== date))); }
+  catch(e) {}
+}
+
 function recoverVerbatimInputs(messages) {
   return messages
     .filter(message => message.role === 'user')
     .map(message => message.content)
     .filter(content =>
       !content.startsWith('Start the journal session.') &&
+      !content.startsWith('Start a backlog journal session') &&
       !content.startsWith('Start the review session.') &&
       !content.startsWith('Continue the review.') &&
       !content.startsWith('[Fetched entry:')
     );
 }
 
-function loadDraft() {
-  try {
-    const drafts = JSON.parse(localStorage.getItem('ar_drafts') || '[]');
-    if (!drafts.length) return null;
-    const d = drafts[0];
-    return (Date.now() - d.ts) < 18 * 3600000 ? d : null;
-  } catch(e) {
-    return null;
-  }
+function loadDraft(date = null) {
+  const drafts = readDrafts().filter(d => !date || d.date === date);
+  const d = drafts[0];
+  return d && (Date.now() - d.ts) < 18 * 3600000 ? d : null;
 }
 
 // ── UI helpers ────────────────────────────────────────────────────────────────
@@ -1635,6 +1298,7 @@ function closeMenu() {
 function menuGo(dest) {
   closeMenu();
   if (dest === 'settings') openMore();
+  else if (dest === 'backlog') openBacklog();
   else if (dest === 'insights') window.location.href = 'insights.html';
   else if (dest === 'entries') window.location.href = 'entries.html';
 }
@@ -1766,14 +1430,6 @@ document.addEventListener('DOMContentLoaded', () => {
   initBarBubbles();
   initChatGestures();
   initDictation();
-  // Entries → "Continue in Chat" for a past day: pre-fill Fetch so the entry can be loaded into context
-  try {
-    const p = sessionStorage.getItem('ar_fetch');
-    if (p && document.getElementById('fetch-inp')) {
-      sessionStorage.removeItem('ar_fetch');
-      setTimeout(() => { openFetch(); document.getElementById('fetch-inp').value = p; doFetch(); }, 900);
-    }
-  } catch(e) {}
   document.getElementById('input-inner')?.addEventListener('click', () => {
     document.getElementById('inp').focus();
   });
@@ -1851,11 +1507,44 @@ const BRIEF_RE = [
   /fatiguée/i, /tired.{0,10}tonight/i, /matulog na/i,
 ];
 
+// Brief mode changes mid-session travel with the next message, so the cached system prompt stays put.
+function briefNote() {
+  return S.brief
+    ? 'BRIEF MODE is now on: 2 or 3 exchanges at most before the numbers. Skip extended follow-ups. Keep it short.'
+    : 'BRIEF MODE is now off: normal session depth again.';
+}
+
 function toggleBrief() {
   S.brief = !S.brief;
+  S._pendingNote = briefNote();
   document.getElementById('brief-btn').classList.toggle('on', S.brief);
   syncBriefBtn();
   addSys(S.brief ? 'brief mode on' : 'brief mode off');
+}
+
+// ── Backlog: log a past day today ─────────────────────────────────────────────
+function openBacklog() {
+  const ov = document.getElementById('backlog-ov');
+  const inp = document.getElementById('backlog-date');
+  if (!ov || !inp) return;
+  const today = todayManila();
+  inp.max = daysAgo(today, 1);
+  if (!inp.value || inp.value >= today) inp.value = daysAgo(today, 1);
+  document.getElementById('backlog-st').className = 'sh-st';
+  ov.classList.add('show');
+}
+function closeBacklog() { document.getElementById('backlog-ov')?.classList.remove('show'); }
+function ocBacklog(e)   { if (e.target.id === 'backlog-ov') closeBacklog(); }
+
+function startBacklog(date = document.getElementById('backlog-date')?.value) {
+  const today = todayManila();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '') || date >= today) {
+    const st = document.getElementById('backlog-st');
+    if (st) { st.className = 'sh-st show err'; st.textContent = 'Pick a day before today.'; }
+    return;
+  }
+  closeBacklog();
+  newSess(date);
 }
 
 function syncBriefBtn() {
@@ -1939,7 +1628,9 @@ function buildLegacyNarrativeBlock(entry) {
 function buildVerbatimSessionBlock(inputs) {
   const paragraphs = inputs.filter(shouldIncludeVerbatim);
   if (!paragraphs.length) return '';
-  return `<!-- VERBATIM_SESSION_START ${S.sessionDate} -->\n${paragraphs.join('\n\n')}\n<!-- VERBATIM_SESSION_END ${S.sessionDate} -->`;
+  // A backlog session records when the text was actually typed
+  const entered = S.backlog && S.enteredDate && S.enteredDate !== S.sessionDate ? ` entered ${S.enteredDate}` : '';
+  return `<!-- VERBATIM_SESSION_START ${S.sessionDate}${entered} -->\n${paragraphs.join('\n\n')}\n<!-- VERBATIM_SESSION_END ${S.sessionDate} -->`;
 }
 
 function isBevelInput(text) {
@@ -1967,28 +1658,355 @@ function shouldIncludeVerbatim(text) {
   return /[a-zà-ÿ]{3,}/i.test(trimmed) && !/^(yes|no)\b/i.test(trimmed);
 }
 
-function ensureDailySchemaV3(entry) {
-  if (!entry.startsWith('---\n')) return entry;
-  const end = entry.indexOf('\n---', 4);
-  if (end === -1) return entry;
-  let yaml = entry.slice(4, end);
-  if (/^schema_version:/m.test(yaml)) {
-    yaml = yaml.replace(/^schema_version:\s*.*$/m, 'schema_version: 3');
-  } else {
-    yaml = `schema_version: 3\n${yaml}`;
-  }
-  if (!/^kind:/m.test(yaml)) yaml = yaml.replace(/^date:/m, 'kind: daily\ndate:');
-  return `---\n${yaml}${entry.slice(end)}`;
+// ── Daily note properties (Obsidian) ──────────────────────────────────────────
+// Flat top-level properties are the only structured data a daily note keeps.
+// Scores are asked 1–5 and stored 0–100 (× 20). The nested health / graymatter /
+// reflection blocks of older entries are read as a fallback and never written.
+const SCORE_FIELDS = [
+  // [model key (1–5), property (0–100), label]
+  ['energy',        'energy',            'Energy'],
+  ['pain',          'pain/inflammation', 'Pain/Inflammation'],
+  ['sleep_quality', 'sleep_quality',     'Sleep Quality'],
+  ['diet',          'diet',              'Diet Adherence'],
+  ['hydration',     'hydration',         'Hydration'],
+  ['mood',          'mood',              'Mood'],
+  ['anxiety',       'anxiety',           'Anxiety'],
+  ['motivation',    'motivation',        'Motivation'],
+  ['social',        'social_connection', 'Social Connection'],
+  ['clarity',       'cognitive_clarity', 'Cognitive Clarity'],
+];
+const BOOL_FIELDS = ['medications', 'alcohol', 'wind_down'];
+const HEALTH_FIELDS = [
+  // [property, kind, keys accepted from model output or older nested health blocks]
+  ['strain',         'num', ['strain', 'strain_score']],
+  ['sleep_score',    'num', ['sleep_score']],
+  ['sleep_duration', 'min', ['sleep_duration', 'time_asleep', 'total_sleep', 'sleep_time']],
+  ['deep_sleep',     'min', ['deep_sleep', 'deep']],
+  ['REM',            'min', ['rem', 'rem_sleep']],
+  ['SPO2_minimimum', 'num', ['spo2_min', 'spo2_low', 'spo2_minimum', 'spo2_lowest', 'nocturnal_spo2_min']],
+  ['RHR',            'num', ['rhr', 'resting_hr', 'resting_heart_rate']],
+  ['HRV',            'num', ['hrv', 'hrv_avg', 'avg_hrv']],
+  ['steps',          'num', ['steps', 'total_steps']],
+];
+const REFLECTION_KINDS = {
+  gratitude: { header: 'Gratitude', nested: 'gratitude' },
+  win:       { header: 'Wins',      nested: 'wins' },
+  memory:    { header: 'Memory',    nested: 'memory' },
+};
+// Top-level keys the app owns; anything else in a note's frontmatter is kept as written
+const DAILY_KEYS = new Set([
+  'type', 'date', 'year', 'schema_version', 'kind', 'health', 'graymatter', 'reflection',
+  'flags', 'people', 'gratitude', 'win', 'memory', ...BOOL_FIELDS,
+  ...SCORE_FIELDS.map(f => f[1]), ...HEALTH_FIELDS.map(f => f[0]),
+]);
+
+const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
+
+function unquote(v) {
+  const s = String(v ?? '').trim();
+  if (/^".*"$/.test(s)) { try { return JSON.parse(s); } catch(e) { return s.slice(1, -1); } }
+  if (/^'.*'$/.test(s)) return s.slice(1, -1).replace(/''/g, "'");
+  return s === 'null' || s === '~' ? '' : s;
 }
 
-function finalizeDailyEntry(modelEntry) {
-  const structured = ensureDailySchemaV3(stripGeneratedVerbatim(modelEntry));
+// Small YAML reader for note frontmatter: top-level scalars and lists, one level of
+// nested maps (health:, graymatter:, reflection:), and lists inside those maps.
+function parseFrontmatter(content) {
+  const out = { data: {}, raw: {}, order: [], body: content || '', found: false };
+  if (!content || !content.startsWith('---')) return out;
+  const end = content.indexOf('\n---', 3);
+  if (end === -1) return out;
+  out.found = true;
+  const after = content.indexOf('\n', end + 4);
+  out.body = after === -1 ? '' : content.slice(after + 1);
+  let key = null, sub = null;
+  const push = (obj, k, val) => {
+    if (!Array.isArray(obj[k])) obj[k] = obj[k] ? [obj[k]] : [];
+    obj[k].push(val);
+  };
+  for (const line of content.slice(content.indexOf('\n') + 1, end).split('\n')) {
+    const top = /^([^\s#-][^:]*?):(?:[ \t]+(.*?))?[ \t]*$/.exec(line);
+    if (top) {
+      key = top[1].trim(); sub = null;
+      out.order.push(key);
+      out.raw[key] = line;
+      const v = (top[2] ?? '').trim();
+      out.data[key] = /^\[.*\]$/.test(v)
+        ? v.slice(1, -1).split(',').map(s => unquote(s)).filter(Boolean)
+        : unquote(v);
+      continue;
+    }
+    if (!key) continue;
+    out.raw[key] += '\n' + line;
+    if (!line.trim()) continue;
+    const item = /^(\s*)- (.*)$/.exec(line);
+    const child = /^ {2,}([^\s:#-][^:]*?):(?:[ \t]+(.*?))?[ \t]*$/.exec(line);
+    if (item) {
+      const val = unquote(item[2]);
+      if (item[1].length >= 4 && sub && isObj(out.data[key])) push(out.data[key], sub, val);
+      else push(out.data, key, val);
+    } else if (child) {
+      if (!isObj(out.data[key])) out.data[key] = {};
+      sub = child[1].trim();
+      const v = (child[2] ?? '').trim();
+      out.data[key][sub] = /^\[.*\]$/.test(v) ? v.slice(1, -1).split(',').map(s => unquote(s)).filter(Boolean) : unquote(v);
+    }
+  }
+  return out;
+}
+
+function toNumber(v) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'number') return v;
+  const s = String(v).trim();
+  if (!s || /^(missing|none|n\/a|na|-)$/i.test(s)) return null;
+  const m = /-?\d[\d,]*(?:\.\d+)?/.exec(s);
+  return m ? parseFloat(m[0].replace(/,/g, '')) : null;
+}
+
+function toMinutes(v) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'number') return Math.round(v);
+  const s = String(v).trim().toLowerCase();
+  if (!s || /^(missing|none|n\/a|na|-)$/.test(s)) return null;
+  let m = /(\d+)\s*h(?:rs?|ours?)?\s*(?:(\d+)\s*m)?/.exec(s);
+  if (m) return +m[1] * 60 + (m[2] ? +m[2] : 0);
+  m = /^(\d+):(\d{2})$/.exec(s);
+  if (m) return +m[1] * 60 + +m[2];
+  m = /^(\d+(?:\.\d+)?)\s*(m|min|mins|minutes)?$/.exec(s);
+  return m ? Math.round(+m[1]) : null;
+}
+
+function toBool(v) {
+  if (typeof v === 'boolean') return v;
+  const s = String(v ?? '').trim().toLowerCase();
+  if (['true', 'yes', 'y'].includes(s)) return true;
+  if (['false', 'no', 'n'].includes(s)) return false;
+  return null;
+}
+
+function toList(v) {
+  if (Array.isArray(v)) return v.map(x => String(x).trim()).filter(Boolean);
+  return v ? [String(v).trim()] : [];
+}
+
+const stripWikilink = s => String(s).replace(/^\[\[|\]\]$/g, '').split('|').pop().trim();
+
+// Display text of a reflection: the alias of a property link, or a reflections.md
+// line without its date, tags, block ID, and wikilink brackets.
+function linkAlias(text) {
+  const s = String(text || '').trim();
+  const link = /^\[\[[^\]|]*\|([^\]]*)\]\]$/.exec(s);
+  if (link) return link[1].trim();
+  return s
+    .replace(/\[\[([^\]|]*)\|([^\]]*)\]\]/g, '$2')
+    .replace(/\[\[([^\]]*)\]\]/g, '$1')
+    .replace(/\s\^[\w-]+\s*$/, '')
+    .replace(/\s#(gratitude|win|memory)\b/g, '')
+    .replace(/[|[\]]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\.+$/, '');
+}
+
+// Normalized view of a saved daily note (flat properties first, nested fallback).
+function readDaily(content) {
+  const fm = parseFrontmatter(content);
+  const d = fm.data;
+  const gm = isObj(d.graymatter) ? d.graymatter : {};
+  const hl = isObj(d.health) ? d.health : {};
+  const rf = isObj(d.reflection) ? d.reflection : {};
+  const scores = {}, bools = {}, health = {}, links = {}, reflections = {};
+  for (const [mk, prop] of SCORE_FIELDS) {
+    const flat = toNumber(d[prop]);
+    const nested = toNumber(gm[mk]);
+    scores[mk] = flat !== null ? flat : nested !== null ? Math.round(nested * 20) : null;
+  }
+  for (const k of BOOL_FIELDS) bools[k] = toBool(d[k]) ?? toBool(gm[k]);
+  for (const [prop, kind, aliases] of HEALTH_FIELDS) {
+    const conv = kind === 'min' ? toMinutes : toNumber;
+    let v = conv(d[prop]);
+    for (const a of aliases) { if (v !== null) break; v = conv(hl[a]); }
+    health[prop] = v;
+  }
+  for (const [kind, { nested }] of Object.entries(REFLECTION_KINDS)) {
+    const flat = typeof d[kind] === 'string' ? d[kind] : '';
+    if (/^\[\[.*\]\]$/.test(flat)) links[kind] = flat;
+    reflections[kind] = flat ? linkAlias(flat) : toList(rf[nested]).join('; ');
+  }
+  const mapped = new Set(HEALTH_FIELDS.flatMap(f => f[2]));
+  const healthExtras = Object.entries(hl).filter(([k, v]) => !mapped.has(k) && String(v).trim() && !/^missing$/i.test(String(v).trim()));
+  return {
+    fm, date: String(d.date || ''), schemaVersion: d.schema_version ? Number(d.schema_version) || null : null,
+    scores, bools, health, links, reflections, healthExtras,
+    flags: toList(d.flags), people: toList(d.people).map(stripWikilink),
+  };
+}
+
+// Normalized view of the model's entry frontmatter (1–5 scores, raw Bevel values).
+function readModelDaily(data) {
+  const scores = {}, bools = {}, health = {};
+  for (const [mk, prop] of SCORE_FIELDS) {
+    const v = toNumber(data[mk] ?? data[prop]);
+    scores[mk] = v === null ? null : Math.round(Math.min(5, Math.max(0, v)) * 20);
+  }
+  for (const k of BOOL_FIELDS) bools[k] = toBool(data[k]);
+  for (const [prop, kind, aliases] of HEALTH_FIELDS) {
+    const conv = kind === 'min' ? toMinutes : toNumber;
+    let v = conv(data[prop]);
+    for (const a of aliases) { if (v !== null) break; v = conv(data[a]); }
+    health[prop] = v;
+  }
+  return { scores, bools, health, flags: toList(data.flags), people: toList(data.people).map(stripWikilink) };
+}
+
+function yamlKV(key, value) {
+  return value === '' || value === null || value === undefined ? `${key}:` : `${key}: ${value}`;
+}
+
+function formatDailyFrontmatter(daily, { date, links = {}, keep = [] }) {
+  const num = v => (v === null || v === undefined || Number.isNaN(v) ? '' : String(Math.round(v * 10) / 10));
+  const list = (key, items) => items.length ? `${key}:\n${items.map(i => `  - ${JSON.stringify(i)}`).join('\n')}` : `${key}:`;
+  const lines = ['type: daily', `date: ${date}`, `year: ${Number(date.slice(0, 4))}`];
+  if (daily.schemaVersion) lines.push(`schema_version: ${daily.schemaVersion}`);
+  for (const [mk, prop] of SCORE_FIELDS) lines.push(yamlKV(prop, num(daily.scores[mk])));
+  for (const k of BOOL_FIELDS) lines.push(yamlKV(k, daily.bools[k] === null || daily.bools[k] === undefined ? '' : String(daily.bools[k])));
+  for (const [prop] of HEALTH_FIELDS) lines.push(yamlKV(prop, num(daily.health[prop])));
+  for (const kind of Object.keys(REFLECTION_KINDS)) lines.push(yamlKV(kind, links[kind] ? JSON.stringify(links[kind]) : ''));
+  lines.push(list('flags', daily.flags));
+  lines.push(list('people', daily.people.map(n => `[[${n}]]`)));
+  lines.push(...keep);
+  return `---\n${lines.join('\n')}\n---\n`;
+}
+
+// Raw frontmatter lines for keys the app doesn't own (tags, aliases, anything hand-added)
+function unknownFrontmatter(fm) {
+  return fm.order.filter((k, i) => !DAILY_KEYS.has(k) && fm.order.indexOf(k) === i).map(k => fm.raw[k].trimEnd());
+}
+
+// ── reflections.md: one bullet per date per section, addressed by block ID ────
+function reflectionLineDate(line) {
+  return /^- \[\[(?:journal\/daily\/\d{4}\/)?(\d{4}-\d{2}-\d{2})/.exec(line)?.[1] || null;
+}
+
+function findReflectionLine(doc, date, kind) {
+  if (!doc) return null;
+  const r = sectionRange(doc, REFLECTION_KINDS[kind].header);
+  if (!r) return null;
+  const line = doc.slice(r.bodyStart, r.end).split('\n').find(l => reflectionLineDate(l) === date);
+  return line ? { line, id: /\^([\w-]+)\s*$/.exec(line)?.[1] || null } : null;
+}
+
+function reflectionId(doc, date, kind) {
+  return findReflectionLine(doc, date, kind)?.id || `daily-${date}-${kind}-1`;
+}
+
+function cleanReflectionText(text) {
+  return String(text || '')
+    .replace(/\s\^[\w-]+\s*$/, '')
+    .replace(/\s#(gratitude|win|memory)\b/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function formatReflectionLine(date, kind, text, id) {
+  return `- [[journal/daily/${date.slice(0, 4)}/${date}|${date}]] · ${cleanReflectionText(text)} #${kind} ^${id}`;
+}
+
+function reflectionLink(date, kind, text, doc = S.reflections) {
+  return `[[notes/reflections#^${reflectionId(doc, date, kind)}|${linkAlias(text)}]]`;
+}
+
+// Replaces the date's bullet in each section (keeping its block ID) or inserts a
+// new one in date order, newest first. Never adds a second bullet for a date.
+function mergeReflections(doc, date, items) {
+  let out = doc || `---\ntags:\n  - reflections\nlast_updated: x\n---\n\n# Reflections Log\n\n*Last updated: [[x]]*\n\n---\n\n## Gratitude\n\n---\n\n## Wins\n\n---\n\n## Memory\n`;
+  for (const [kind, { header }] of Object.entries(REFLECTION_KINDS)) {
+    const text = cleanReflectionText(items?.[kind]);
+    if (!text) continue;
+    if (!sectionRange(out, header)) out = appendSection(out, header, '');
+    const r = sectionRange(out, header);
+    const lines = out.slice(r.bodyStart, r.end).split('\n');
+    const idx = lines.findIndex(l => reflectionLineDate(l) === date);
+    const id = (idx !== -1 && /\^([\w-]+)\s*$/.exec(lines[idx])?.[1]) || `daily-${date}-${kind}-1`;
+    const line = formatReflectionLine(date, kind, text, id);
+    if (idx !== -1) {
+      lines[idx] = line;
+    } else {
+      let at = lines.findIndex(l => { const d = reflectionLineDate(l); return d && d < date; });
+      if (at === -1) {
+        let last = -1;
+        lines.forEach((l, i) => { if (reflectionLineDate(l)) last = i; });
+        if (last === -1) { lines.splice(1, 0, ''); at = 2; } else at = last + 1;
+      }
+      lines.splice(at, 0, line);
+    }
+    out = out.slice(0, r.bodyStart) + lines.join('\n') + out.slice(r.end);
+  }
+  return stampUpdated(out);
+}
+
+function parseReflectionItems(block) {
+  const items = {};
+  for (const line of (block || '').split('\n')) {
+    const m = /^\s*-?\s*(gratitude|win|wins|memory)\s*:\s*(.+)$/i.exec(line);
+    if (!m) continue;
+    const kind = m[1].toLowerCase() === 'wins' ? 'win' : m[1].toLowerCase();
+    const text = m[2].trim();
+    const placeholder = /^\[[^[].*\]$/.test(text); // an unfilled "[one sentence]"
+    if (text && !placeholder && !/^(none|n\/a|-)$/i.test(text)) items[kind] = text;
+  }
+  return items;
+}
+
+// Builds the saved file: app-owned properties, the model's body sections, and the
+// app-owned verbatim record. On a same-day continuation, blanks fall back to the
+// earlier entry's values.
+function finalizeDailyEntry(modelEntry, items = S.pendingReflections) {
+  const date = S.sessionDate;
+  const cleaned = stripGeneratedVerbatim(modelEntry);
+  const fm = parseFrontmatter(cleaned);
+  const daily = readModelDaily(fm.data);
+  const prior = S.existingEntry ? readDaily(S.existingEntry) : null;
+  if (prior) {
+    for (const [mk] of SCORE_FIELDS) if (daily.scores[mk] === null) daily.scores[mk] = prior.scores[mk];
+    for (const k of BOOL_FIELDS) if (daily.bools[k] === null) daily.bools[k] = prior.bools[k];
+    for (const [prop] of HEALTH_FIELDS) if (daily.health[prop] === null) daily.health[prop] = prior.health[prop];
+    if (!daily.flags.length) daily.flags = prior.flags;
+    daily.people = [...new Set([...prior.people, ...daily.people])];
+  }
+  daily.schemaVersion = 3;
+  const links = {};
+  for (const kind of Object.keys(REFLECTION_KINDS)) {
+    if (items?.[kind]) links[kind] = reflectionLink(date, kind, items[kind]);
+    else if (prior?.links[kind]) links[kind] = prior.links[kind];
+  }
+  const body = (fm.found ? fm.body : cleaned).trim();
   const existing = extractExistingVerbatim(S.existingEntry);
   const legacy = buildLegacyNarrativeBlock(S.existingEntry);
   const newInputs = S.verbatimInputs.slice(S._verbatimCommittedCount);
   const current = buildVerbatimSessionBlock(newInputs);
   const source = [existing || VERBATIM_NOTICE, legacy, current].filter(Boolean).join('\n\n');
-  return `${structured}\n\n## Verbatim\n\n${source}\n`;
+  const keep = prior ? unknownFrontmatter(prior.fm) : [];
+  return `${formatDailyFrontmatter(daily, { date, links, keep })}\n${body}\n\n## Verbatim\n\n${source}\n`;
+}
+
+// The existing entry as the model should see it: 1–5 scores and readable durations.
+function entryForModel(content) {
+  if (!content) return '';
+  const d = readDaily(content);
+  const hm = m => (m === null ? '' : `${Math.floor(m / 60)}h ${m % 60}m`);
+  const lines = [];
+  for (const [mk] of SCORE_FIELDS) lines.push(yamlKV(mk, d.scores[mk] === null ? '' : String(d.scores[mk] / 20)));
+  for (const k of BOOL_FIELDS) lines.push(yamlKV(k, d.bools[k] === null ? '' : String(d.bools[k])));
+  for (const [prop, kind, aliases] of HEALTH_FIELDS) {
+    const v = d.health[prop];
+    lines.push(yamlKV(aliases[0], v === null ? '' : kind === 'min' ? hm(v) : String(v)));
+  }
+  if (d.flags.length) lines.push(`flags: ${JSON.stringify(d.flags)}`);
+  if (d.people.length) lines.push(`people: ${JSON.stringify(d.people)}`);
+  for (const kind of Object.keys(REFLECTION_KINDS)) if (d.reflections[kind]) lines.push(`${kind}: ${d.reflections[kind]}`);
+  return `---\n${lines.join('\n')}\n---\n\n${stripGeneratedVerbatim(d.fm.found ? d.fm.body : content).trim()}`;
 }
 
 function githubContentsUrl(path) {
@@ -2107,23 +2125,21 @@ function saveTrackedFile(key, content, commitMessage, params = {}) {
 
 // ── Save bar cascade ──────────────────────────────────────────────────────────
 // Advances to the next queued save bar after one is saved or dismissed.
-// Daily order:  patterns → goals-summary → insights → lessons → people → people-notes → evolution → reflections
-// Review order: goals-summary → people-notes → people
+// Daily order:  patterns → goals-summary → insights → lessons → people-notes → evolution
+// Review order: goals-summary → people-notes
+// Reflections, the people profile, and threads save without a bar (see afterEntrySaved).
 function advanceCascade() {
   const daily = [
     ['_queuedPatterns',     showPatBar],
     ['_queuedGoalsSummary', showGoalsSummaryBar],
     ['_queuedInsights',     showInsightsBar],
     ['_queuedLessons',      showLessonsBar],
-    ['_queuedPeople',       showPeopleBar],
     ['_queuedPeopleNotes',  showPeopleNotesBar],
     ['_queuedEvolution',    showEvoBar],
-    ['_queuedReflections',  showReflectionsBar],
   ];
   const review = [
     ['_queuedGoalsSummary', showGoalsSummaryBar],
     ['_queuedPeopleNotes',  showPeopleNotesBar],
-    ['_queuedPeople',       showPeopleBar],
   ];
   for (const [key, fn] of (S.reviewMode ? review : daily)) {
     if (S[key]) { const v = S[key]; S[key] = null; fn(v); return; }
@@ -2151,12 +2167,11 @@ async function saveEntry() {
     );
     setSaveSt('ok', 'saved');
     addSys(`saved → ${S.pendingPath}`);
-    triggerPostEntryReview();
     S.existingEntry = savedEntry;
     S._verbatimCommittedCount = savedVerbatimCount;
-    S._cachedSysPrompt = null;
     S.pendingEntry = null; S.pendingPath = null; S.pendingVerbatimCount = null;
-    try { localStorage.removeItem('ar_drafts'); } catch(e) {}
+    clearDraft(S.sessionDate);
+    afterEntrySaved();
     setTimeout(() => {
       document.getElementById('save-bar').classList.remove('show');
       document.getElementById('save-st').className = '';
@@ -2171,6 +2186,8 @@ async function saveEntry() {
 
 function dismissSave() {
   S.pendingEntry = null; S.pendingPath = null; S.pendingVerbatimCount = null;
+  // Reflections and people counts belong to the entry; they don't save without it
+  S.pendingReflections = null; S._pendingPeople = null;
   document.getElementById('save-bar').classList.remove('show');
   document.getElementById('save-st').className = '';
   updatePendingBadge();
@@ -2204,7 +2221,6 @@ async function saveState() {
   try {
     await saveTrackedFile('state', S.pendingState, 'state: update state-of-miles.md');
     S.stateOfMiles = S.pendingState; // update in-memory so current session uses new doc
-    S._cachedSysPrompt = null;
     setStateSt('ok', 'saved');
     addSys('state doc updated → notes/state-of-miles.md');
     S.pendingState = null;
@@ -2247,7 +2263,6 @@ async function savePatterns() {
   try {
     await saveTrackedFile('patterns', S.pendingPatterns, 'patterns: update notes/patterns.md');
     S.patterns = S.pendingPatterns;
-    S._cachedSysPrompt = null;
     setPatSt('ok', 'saved');
     addSys('patterns updated → notes/patterns.md');
     S.pendingPatterns = null;
@@ -2292,7 +2307,6 @@ async function saveGoalsSummary() {
   try {
     await saveTrackedFile('goalsSummary', S.pendingGoalsSummary, 'goals-summary: update notes/goals-summary.md');
     S.goals = S.pendingGoalsSummary;
-    S._cachedSysPrompt = null;
     setGoalsSummarySt('ok', 'saved');
     addSys('goals summary updated → notes/goals-summary.md');
     S.pendingGoalsSummary = null;
@@ -2340,7 +2354,6 @@ async function saveInsights() {
   try {
     await saveTrackedFile('chatInsights', S.pendingInsights, 'insights: update notes/chat-insights.md');
     S.chatInsights = S.pendingInsights;
-    S._cachedSysPrompt = null;
     setInsightsSt('ok', 'saved');
     addSys('insights updated → notes/chat-insights.md');
     S.pendingInsights = null;
@@ -2386,7 +2399,6 @@ async function saveLessons() {
   try {
     await saveTrackedFile('lessons', S.pendingLessons, 'lessons: update notes/lessons.md');
     S.lessons = S.pendingLessons;
-    S._cachedSysPrompt = null;
     setLessonsSt('ok', 'saved');
     addSys('lessons updated → notes/lessons.md');
     S.pendingLessons = null;
@@ -2405,12 +2417,12 @@ async function saveLessons() {
 // ── Threads auto-save (silent, fire-and-forget) ───────────────────────────────
 async function saveThreads() {
   if (!S._pendingThreads) return true;
-  const content = S._pendingThreads;
+  const patch = S._pendingThreads;
   try {
-    await saveTrackedFile('threads', content, 'threads: update notes/threads.md');
-    if (S._pendingThreads === content) S._pendingThreads = null;
-    S.threads = content;
-    S._cachedSysPrompt = null;
+    const merged = mergeThreadsPatch(S.threads, patch);
+    await saveTrackedFile('threads', merged, 'threads: update notes/threads.md');
+    if (S._pendingThreads === patch) S._pendingThreads = null;
+    S.threads = merged;
     addSys('threads updated → notes/threads.md');
     return true;
   } catch(err) {
@@ -2419,13 +2431,61 @@ async function saveThreads() {
   }
 }
 
+// ── Silent saves after the entry (or review) is written ───────────────────────
+// Reflections, people-profile counts, and threads are mechanical merges, so they
+// save without a bar. A failed reflections save falls back to its bar for retry.
+async function saveReflectionItems(items) {
+  const path = filePath('reflections');
+  const { sha, content } = await getFileInfo(path); // refetch: merge against the latest file
+  const merged = mergeReflections(content, S.sessionDate, items);
+  await githubPut(path, merged, 'reflections: update notes/reflections.md', sha);
+  S.reflections = merged;
+}
+
+async function savePeopleSilently() {
+  const upd = S._pendingPeople;
+  if (!upd || (!upd.names.length && !upd.patch)) { S._pendingPeople = null; return; }
+  try {
+    const merged = mergePeopleProfile(S.peopleProfile, upd.names, upd.patch, S.sessionDate);
+    await saveTrackedFile('peopleProfile', merged, 'people: update notes/people-profile.md');
+    S.peopleProfile = merged;
+    if (S._pendingPeople === upd) S._pendingPeople = null;
+    addSys('people profile updated → notes/people-profile.md');
+  } catch(err) {
+    addSys(`people profile save failed: ${friendlyError(err)}`);
+  }
+}
+
+async function afterEntrySaved() {
+  if (S.pendingReflections && Object.keys(S.pendingReflections).length) {
+    const items = S.pendingReflections;
+    try {
+      await saveReflectionItems(items);
+      if (S.pendingReflections === items) S.pendingReflections = null;
+      addSys('reflections updated → notes/reflections.md');
+    } catch(err) {
+      addSys(`reflections save failed: ${friendlyError(err)}`);
+      showReflectionsBar(items);
+    }
+  }
+  await savePeopleSilently();
+  // A thread that points at a new insight waits for that insight to be saved
+  if (S._pendingThreads && !S.pendingInsights && !S._queuedInsights) await saveThreads();
+  updatePendingBadge();
+}
+
 // ── Pending badge + queue recovery ────────────────────────────────────────────
 // Updates the small nav indicator showing how many notes are retained (Later'd) this session.
-function updatePendingBadge() {
-  const count = [
+function pendingNotes() {
+  return [
     S.pendingPatterns, S.pendingGoalsSummary, S.pendingInsights,
-    S.pendingLessons, S.pendingPeople, S.pendingPeopleNotes, S.pendingEvolution, S.pendingReflections,
-  ].filter(Boolean).length;
+    S.pendingLessons, S.pendingPeopleNotes, S.pendingEvolution,
+    S.pendingEntry ? null : S.pendingReflections, // until the entry saves, reflections ride with it
+  ].filter(Boolean);
+}
+
+function updatePendingBadge() {
+  const count = pendingNotes().length;
   const badge = document.getElementById('pending-badge');
   if (!badge) return;
   if (count > 0) {
@@ -2444,7 +2504,6 @@ function openPendingQueue() {
     [S.pendingGoalsSummary, showGoalsSummaryBar],
     [S.pendingInsights,     showInsightsBar],
     [S.pendingLessons,      showLessonsBar],
-    [S.pendingPeople,       showPeopleBar],
     [S.pendingPeopleNotes,  showPeopleNotesBar],
     [S.pendingEvolution,    showEvoBar],
     [S.pendingReflections,  showReflectionsBar],
@@ -2459,7 +2518,6 @@ function discardPatterns()    { S.pendingPatterns     = null; document.getElemen
 function discardGoalsSummary(){ S.pendingGoalsSummary = null; document.getElementById('goals-summary-bar').classList.remove('show'); document.getElementById('goals-summary-st').className = ''; updatePendingBadge(); advanceCascade(); }
 function discardInsights()    { S.pendingInsights     = null; S._pendingThreads = null; document.getElementById('insights-bar').classList.remove('show');      document.getElementById('insights-st').className      = ''; updatePendingBadge(); advanceCascade(); }
 function discardLessons()     { S.pendingLessons      = null; document.getElementById('lessons-bar').classList.remove('show');       document.getElementById('lessons-st').className       = ''; updatePendingBadge(); advanceCascade(); }
-function discardPeople()      { S.pendingPeople       = null; document.getElementById('people-bar').classList.remove('show');        document.getElementById('people-st').className        = ''; updatePendingBadge(); advanceCascade(); }
 function discardPeopleNotes() { S.pendingPeopleNotes  = null; document.getElementById('people-notes-bar').classList.remove('show');  document.getElementById('people-notes-st').className  = ''; updatePendingBadge(); advanceCascade(); }
 function discardEvolution()   { S.pendingEvolution    = null; document.getElementById('evo-bar').classList.remove('show');           document.getElementById('evo-st').className           = ''; updatePendingBadge(); advanceCascade(); }
 function discardReflections() { S.pendingReflections  = null; document.getElementById('reflections-bar').classList.remove('show');   document.getElementById('reflections-st').className   = ''; updatePendingBadge(); advanceCascade(); }
@@ -2468,22 +2526,15 @@ function discardReflections() { S.pendingReflections  = null; document.getElemen
 // Called from _pendingClearPrompt when user chooses "save all".
 // Uses Promise.allSettled so partial GitHub failures don't silently discard unsaved notes:
 // only fully successful saves are cleared from pending state; failed saves remain for recovery.
-async function _saveAllPendingAndClear() {
+async function _saveAllPendingAndClear(nextDate = null) {
   const jobs = [];
   if (S.pendingPatterns)     jobs.push({ field: 'pendingPatterns',     p: saveTrackedFile('patterns',      S.pendingPatterns,     'patterns: update notes/patterns.md') });
   if (S.pendingGoalsSummary) jobs.push({ field: 'pendingGoalsSummary', p: saveTrackedFile('goalsSummary',  S.pendingGoalsSummary, 'goals-summary: update notes/goals-summary.md') });
   if (S.pendingInsights)     jobs.push({ field: 'pendingInsights',     p: saveTrackedFile('chatInsights',  S.pendingInsights,     'insights: update notes/chat-insights.md') });
   if (S.pendingLessons)      jobs.push({ field: 'pendingLessons',      p: saveTrackedFile('lessons',       S.pendingLessons,      'lessons: update notes/lessons.md') });
-  if (S.pendingPeople)       jobs.push({ field: 'pendingPeople',       p: saveTrackedFile('peopleProfile', S.pendingPeople,       'people: update notes/people-profile.md') });
   if (S.pendingPeopleNotes)  jobs.push({ field: 'pendingPeopleNotes',  p: saveTrackedFile('peopleNotes',   S.pendingPeopleNotes,  'people-notes: update notes/people-notes.md') });
   if (S.pendingEvolution)    jobs.push({ field: 'pendingEvolution',    p: saveTrackedFile('evolution',     S.pendingEvolution,    'evolution: update notes/evolution.md') });
-  if (S.pendingReflections) {
-    jobs.push({ field: 'pendingReflections', p:
-      getFileInfo(filePath('reflections')).then(({ sha, content: existing }) =>
-        githubPut(filePath('reflections'), mergeReflectionsUpdate(existing, S.pendingReflections), 'reflections: update notes/reflections.md', sha)
-      )
-    });
-  }
+  if (S.pendingReflections)  jobs.push({ field: 'pendingReflections',  p: saveReflectionItems(S.pendingReflections) });
 
   const results = await Promise.allSettled(jobs.map(j => j.p));
   const failedNames = [];
@@ -2492,7 +2543,6 @@ async function _saveAllPendingAndClear() {
     pendingGoalsSummary: 'goals summary',
     pendingInsights:     'insights',
     pendingLessons:      'lessons',
-    pendingPeople:       'people profile',
     pendingPeopleNotes:  'people notes',
     pendingEvolution:    'evolution',
     pendingReflections:  'reflections',
@@ -2518,18 +2568,15 @@ async function _saveAllPendingAndClear() {
   if (failedNames.length > 0) {
     addSys(`could not save: ${failedNames.join(', ')} — still available via the pending badge`);
   } else {
-    _clearAndStart();
+    _clearAndStart(nextDate);
   }
 }
 
 // Inline prompt for resolving retained notes before session reset.
-function _pendingClearPrompt() {
+function _pendingClearPrompt(nextDate = null) {
   const existing = document.getElementById('inline-confirm');
   if (existing) existing.remove();
-  const count = [
-    S.pendingPatterns, S.pendingGoalsSummary, S.pendingInsights,
-    S.pendingLessons, S.pendingPeople, S.pendingPeopleNotes, S.pendingEvolution, S.pendingReflections,
-  ].filter(Boolean).length;
+  const count = pendingNotes().length;
   const bar = document.createElement('div');
   bar.id = 'inline-confirm';
   const span = document.createElement('span');
@@ -2537,59 +2584,15 @@ function _pendingClearPrompt() {
   span.textContent = `${count} unsaved note${count === 1 ? '' : 's'} from this session — save or discard before clearing`;
   const saveBtn = document.createElement('button');
   saveBtn.className = 'ic-yes'; saveBtn.textContent = 'save all';
-  saveBtn.onclick = () => { bar.remove(); _saveAllPendingAndClear(); };
+  saveBtn.onclick = () => { bar.remove(); _saveAllPendingAndClear(nextDate); };
   const discardBtn = document.createElement('button');
   discardBtn.className = 'ic-no'; discardBtn.textContent = 'discard';
-  discardBtn.onclick = () => { bar.remove(); _clearAndStart(); };
+  discardBtn.onclick = () => { bar.remove(); _clearAndStart(nextDate); };
   const cancelBtn = document.createElement('button');
   cancelBtn.className = 'ic-no'; cancelBtn.textContent = 'cancel';
   cancelBtn.onclick = () => bar.remove();
   bar.append(span, saveBtn, discardBtn, cancelBtn);
   document.getElementById('input-wrap').prepend(bar);
-}
-
-// ── People profile save ───────────────────────────────────────────────────────
-function setPeopleSt(type, txt) {
-  const e = document.getElementById('people-st');
-  e.className = `show ${type}`; e.textContent = txt;
-}
-
-function showPeopleBar(content) {
-  S.pendingPeople = content;
-  document.getElementById('people-go').disabled = false;
-  document.getElementById('people-st').className = '';
-  document.getElementById('people-bar').classList.add('show');
-}
-
-function dismissPeople() {
-  // S.pendingPeople retained — user can recover via pending badge
-  document.getElementById('people-bar').classList.remove('show');
-  document.getElementById('people-st').className = '';
-  updatePendingBadge();
-  advanceCascade();
-}
-
-async function savePeople() {
-  if (!S.pendingPeople) return;
-  const btn = document.getElementById('people-go');
-  btn.disabled = true;
-  setPeopleSt('info', 'writing…');
-  try {
-    await saveTrackedFile('peopleProfile', S.pendingPeople, 'people: update notes/people-profile.md');
-    S.peopleProfile = S.pendingPeople;
-    setPeopleSt('ok', 'saved');
-    addSys('people profile updated → notes/people-profile.md');
-    S.pendingPeople = null;
-    setTimeout(() => {
-      document.getElementById('people-bar').classList.remove('show');
-      document.getElementById('people-st').className = '';
-      updatePendingBadge();
-      advanceCascade();
-    }, 2400);
-  } catch(err) {
-    setPeopleSt('err', friendlyError(err));
-    btn.disabled = false;
-  }
 }
 
 // ── People notes save ─────────────────────────────────────────────────────────
@@ -2669,8 +2672,8 @@ async function saveReview() {
     S.existingReview = merged;
     setReviewSt('ok', 'saved');
     addSys('review saved → goals/review-log.md');
-    triggerPostEntryReview();
     S.pendingReview = null;
+    savePeopleSilently();
     setTimeout(() => {
       document.getElementById('review-bar').classList.remove('show');
       document.getElementById('review-st').className = '';
@@ -2750,52 +2753,13 @@ function dismissReflections() {
   advanceCascade();
 }
 
-function insertAtSectionTop(doc, header, line) {
-  const marker = '\n' + header + '\n';
-  const idx = doc.indexOf(marker);
-  if (idx === -1) return doc;
-  const afterHeader = idx + marker.length;
-  // Skip blank lines to find where the list starts (or where to begin one)
-  let pos = afterHeader;
-  while (pos < doc.length && doc[pos] === '\n') pos++;
-  return doc.slice(0, pos) + line + '\n' + doc.slice(pos);
-}
-
-function mergeReflectionsUpdate(currentDoc, newEntry) {
-  const date = S.sessionDate;
-  const lines = newEntry.split('\n').map(l => l.trim()).filter(Boolean);
-  const gratLine = lines.find(l => /#gratitude\b/.test(l)) || '';
-  const winLine  = lines.find(l => /#win\b/.test(l))       || '';
-  const memLine  = lines.find(l => /#memory\b/.test(l))    || '';
-
-  if (!currentDoc) {
-    // First write — build the full file with three sections
-    return `---\ntags: [reflections]\n---\n\n# Reflections Log\n\n*Last updated: [[${date}]]*\n\n---\n\n## Gratitude\n\n${gratLine}\n\n---\n\n## Wins\n\n${winLine}\n\n---\n\n## Memory\n\n${memLine}\n`;
-  }
-
-  // Update last-updated date
-  let doc = currentDoc.replace(/\*Last updated: \[\[\d{4}-\d{2}-\d{2}\]\]\*/, `*Last updated: [[${date}]]*`);
-
-  // Prepend each line at the top of its section (newest first)
-  if (gratLine) doc = insertAtSectionTop(doc, '## Gratitude', gratLine);
-  if (winLine)  doc = insertAtSectionTop(doc, '## Wins',      winLine);
-  if (memLine)  doc = insertAtSectionTop(doc, '## Memory',    memLine);
-
-  return doc;
-}
-
 async function saveReflections() {
   if (!S.pendingReflections) return;
   const btn = document.getElementById('reflections-go');
   btn.disabled = true;
   setReflectionsSt('info', 'writing…');
   try {
-    // Pre-fetch to get existing content for merge — pass sha to avoid double fetch
-    const reflectionsPath = filePath('reflections');
-    const { sha, content: existing } = await getFileInfo(reflectionsPath);
-    const merged = mergeReflectionsUpdate(existing, S.pendingReflections);
-    await githubPut(reflectionsPath, merged, 'reflections: update notes/reflections.md', sha);
-    S.reflections = merged;
+    await saveReflectionItems(S.pendingReflections);
     setReflectionsSt('ok', 'saved');
     addSys('reflections updated → notes/reflections.md');
     S.pendingReflections = null;
@@ -2815,7 +2779,6 @@ function showSaveBar(entry) {
   S.pendingEntry = finalizeDailyEntry(entry);
   S.pendingPath  = filePath('daily', { date: S.sessionDate });
   S.pendingVerbatimCount = S.verbatimInputs.length;
-  S._reviewFired = false; // allow patterns review for this entry even if a prior one fired this session
   document.getElementById('save-path').textContent = S.pendingPath;
   document.getElementById('save-go').disabled = false;
   document.getElementById('save-st').className = '';
@@ -2823,59 +2786,225 @@ function showSaveBar(entry) {
 }
 
 // ── Claude API (with one retry) ───────────────────────────────────────────────
-async function callClaude(messages, sysOverride = null, retrying = false, maxTokens = 2500) {
+// main: conversation, entry writing, reviews. light: small mechanical jobs.
+const MODELS = Object.freeze({
+  main:  'claude-sonnet-5-5',
+  light: 'claude-haiku-5-5',
+});
+
+// opts: system (string, replaces the journal prompt), model, effort, maxTokens.
+// The journal system prompt is two cached blocks (static persona + frozen session
+// context, 1h TTL); buildCallMessages adds a 5-minute breakpoint on the history.
+async function callClaude(messages, opts = {}, retrying = false) {
+  const { system = null, model = MODELS.main, effort = 'low', maxTokens = 4000, cache = true } = opts;
+  const block = text => cache
+    ? { type: 'text', text, cache_control: { type: 'ephemeral', ttl: '1h' } }
+    : { type: 'text', text };
+  const body = {
+    model,
+    max_tokens: maxTokens,
+    system: system !== null ? [block(system)] : [block(STATIC_PROMPT), block(getSysPrompt())],
+    messages,
+    output_config: { effort },
+  };
+  const headers = {
+    'Content-Type': 'application/json',
+    'x-api-key': CREDS.anthropicKey,
+    'anthropic-version': '2023-06-01',
+    'anthropic-dangerous-direct-browser-access': 'true',
+  };
+  if (model === MODELS.main) {
+    // Server-side fallback if the model declines a request
+    headers['anthropic-beta'] = 'server-side-fallback-2026-07-01';
+    body.fallbacks = 'default';
+  }
   try {
-    const r = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': CREDS.anthropicKey,
-        'anthropic-version': '2023-06-01',
-        'anthropic-beta': 'prompt-caching-2024-07-31',
-        'anthropic-dangerous-direct-browser-access': 'true',
-      },
-      body: JSON.stringify({
-        model:      'claude-sonnet-4-6',
-        max_tokens: maxTokens,
-        system:     sysOverride
-          ? [{ type: 'text', text: sysOverride, cache_control: { type: 'ephemeral' } }]
-          : [
-              { type: 'text', text: STATIC_PROMPT, cache_control: { type: 'ephemeral' } },
-              { type: 'text', text: getSysPrompt(), cache_control: { type: 'ephemeral' } },
-            ],
-        messages,
-      }),
-    });
+    const r = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', headers, body: JSON.stringify(body) });
     if (!r.ok) {
       const e = await r.json().catch(() => ({}));
       throw new Error(e.error?.message || `API error ${r.status}`);
     }
     const data = await r.json();
-    if (!data.content?.[0]?.text) throw new Error('empty response');
-    return data.content[0].text;
+    if (data.usage) console.log(`[claude ${model}]`, data.usage);
+    if (data.stop_reason === 'refusal') throw new Error('claude_refusal');
+    if (data.stop_reason === 'max_tokens') console.warn(`[claude ${model}] stopped at max_tokens`);
+    const text = (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
+    if (!text) throw new Error('empty response');
+    return text;
   } catch(err) {
     if (!retrying && err.message.includes('429')) {
       setStat('thinking', 'rate limited — retrying in 65s…');
       await new Promise(r => setTimeout(r, 65000));
-      return callClaude(messages, sysOverride, true, maxTokens);
+      return callClaude(messages, opts, true);
     }
     if (!retrying && (err.message.includes('network') || err.message.includes('fetch') || err.message.includes('Failed'))) {
       await new Promise(r => setTimeout(r, 1200));
-      return callClaude(messages, sysOverride, true, maxTokens);
+      return callClaude(messages, opts, true);
     }
     throw err;
   }
 }
 
+// ── Conversation history sent to the model ────────────────────────────────────
+// The full session is sent (cached reads are cheap), with attached reference notes.
+// Very long sessions drop old turns in steps of 50 so the cached prefix stays stable.
+const HISTORY_LIMIT = 200;
+const HISTORY_TRIM_STEP = 50;
+
+function buildCallMessages() {
+  let msgs = S.messages;
+  if (msgs.length > HISTORY_LIMIT) {
+    let start = 2 + Math.ceil((msgs.length - HISTORY_LIMIT) / HISTORY_TRIM_STEP) * HISTORY_TRIM_STEP;
+    while (start < msgs.length && msgs[start].role !== 'user') start++;
+    msgs = [...msgs.slice(0, 2), ...msgs.slice(start)];
+  }
+  const out = msgs.map(m => ({ role: m.role, content: m.ctx ? `${m.ctx}\n\n${m.content}` : m.content }));
+  // Cache everything up to the latest assistant turn; the next request reads it back
+  for (let i = out.length - 1; i >= 0; i--) {
+    if (out[i].role === 'assistant') {
+      out[i] = { role: 'assistant', content: [{ type: 'text', text: out[i].content, cache_control: { type: 'ephemeral' } }] };
+      break;
+    }
+  }
+  return out;
+}
+
+// ── Em-dash repair for saved text ─────────────────────────────────────────────
+// Lines with an em dash that Miles didn't type herself are rewritten by the light
+// model (punctuation only). Her own phrases with em dashes are left alone.
+async function repairDashes(blocks) {
+  const own = (S.verbatimInputs || []).join('\n');
+  const hits = [];
+  for (const [key, text] of Object.entries(blocks)) {
+    if (!text) continue;
+    text.split('\n').forEach((line, i) => {
+      if (!line.includes('—')) return;
+      const foreign = [...line.matchAll(/—/g)].some(m => {
+        const around = line.slice(Math.max(0, m.index - 12), m.index + 13);
+        return !own.includes(around);
+      });
+      if (foreign) hits.push({ key, i, line });
+    });
+  }
+  if (!hits.length) return blocks;
+  try {
+    const raw = await callClaude(
+      [{ role: 'user', content: JSON.stringify(hits.map(h => h.line)) }],
+      {
+        system: 'You fix punctuation in journal text. For each line in the JSON array, replace every em dash (—) with a period, comma, colon, or parentheses, whichever reads naturally. Change nothing else: same words, same order, same markdown. Reply with only a JSON array of the rewritten lines, the same length and order.',
+        model: MODELS.light, effort: 'low', maxTokens: 8000, cache: false,
+      },
+    );
+    const fixed = JSON.parse(raw.slice(raw.indexOf('['), raw.lastIndexOf(']') + 1));
+    if (!Array.isArray(fixed) || fixed.length !== hits.length) throw new Error('length mismatch');
+    const out = { ...blocks };
+    const split = {};
+    hits.forEach((h, n) => {
+      split[h.key] = split[h.key] || out[h.key].split('\n');
+      if (typeof fixed[n] === 'string' && fixed[n].trim()) split[h.key][h.i] = fixed[n];
+    });
+    for (const [key, lines] of Object.entries(split)) out[key] = lines.join('\n');
+    return out;
+  } catch(err) {
+    console.warn('[dash repair] skipped:', err.message);
+    return blocks;
+  }
+}
+
+// ── Marker blocks in model output ─────────────────────────────────────────────
+const NOTE_MARKERS = ['ENTRY', 'REFLECTIONS', 'STATE', 'GOALS_SUMMARY', 'PATTERNS', 'CHAT_INSIGHTS', 'LESSONS', 'THREADS', 'PEOPLE', 'PEOPLE_NOTES', 'EVOLUTION', 'REVIEW'];
+
+function extractBlocks(reply) {
+  const blocks = {};
+  for (const name of NOTE_MARKERS) {
+    const v = extractBetween(reply, `<<<${name}_START>>>`, `<<<${name}_END>>>`);
+    if (v) blocks[name] = v;
+  }
+  return blocks;
+}
+
+function displayText(reply) {
+  return reply
+    .replace(/<<<([A-Z_]+)_START>>>[\s\S]*?(<<<\1_END>>>|$)/g, '')
+    .replace(/<<<[A-Z_]+>>>/g, '')
+    .trim();
+}
+
+// Merges each note patch into the file as loaded this session and queues its bar.
+// `queue` true: hold bars until the entry/review bar clears.
+function queueNoteUpdates(b, queue) {
+  const put = (queuedKey, pendingKey, value) => {
+    if (queue) S[queuedKey] = value; else S[pendingKey] = value;
+  };
+  if (b.STATE)         showStateBar(mergeStatePatch(S.stateOfMiles, b.STATE));
+  if (b.PATTERNS)      put('_queuedPatterns',     'pendingPatterns',     mergePatternsPatch(S.patterns, b.PATTERNS));
+  if (b.GOALS_SUMMARY) put('_queuedGoalsSummary', 'pendingGoalsSummary', b.GOALS_SUMMARY);
+  if (b.CHAT_INSIGHTS) put('_queuedInsights',     'pendingInsights',     prependEntries(S.chatInsights, b.CHAT_INSIGHTS, 'Chat Insights', '\n\n---\n\n'));
+  if (b.LESSONS)       put('_queuedLessons',      'pendingLessons',      prependEntries(S.lessons, b.LESSONS, 'Lessons', '\n\n'));
+  if (b.PEOPLE_NOTES)  put('_queuedPeopleNotes',  'pendingPeopleNotes',  appendPeopleNotes(S.peopleNotes, b.PEOPLE_NOTES));
+  if (b.EVOLUTION)     put('_queuedEvolution',    'pendingEvolution',    prependEvolution(S.evolution, b.EVOLUTION));
+  if (b.THREADS)       S._pendingThreads = b.THREADS;
+}
+
+// ── Finalize: write the entry and note updates in one call ────────────────────
+// The finalize instructions ride on the cached conversation as one extra user
+// turn, so they cost input tokens only when an entry is actually written.
+async function runFinalize() {
+  if (S._finalizing) return;
+  S._finalizing = true;
+  S.thinking = true;
+  document.getElementById('send-btn').disabled = true;
+  setStat('thinking', 'writing the entry…');
+  showDots();
+  try {
+    const msgs = buildCallMessages();
+    const instructions = buildFinalizePrompt();
+    const last = msgs[msgs.length - 1];
+    if (last && last.role === 'user') last.content = `${typeof last.content === 'string' ? last.content : last.content[0].text}\n\n${instructions}`;
+    else msgs.push({ role: 'user', content: instructions });
+    const reply = await callClaude(msgs, { effort: 'medium', maxTokens: 16000 });
+    hideDots();
+    let b = extractBlocks(reply);
+    if (!b.ENTRY) {
+      addSys(reply.includes('<<<ENTRY_START>>>')
+        ? 'entry was cut off before it finished — say "write it up" to retry'
+        : 'entry was not generated — say "write it up" to retry');
+      return;
+    }
+    setStat('thinking', 'checking punctuation…');
+    b = await repairDashes(b);
+    S.pendingReflections = parseReflectionItems(b.REFLECTIONS);
+    const people = readModelDaily(parseFrontmatter(b.ENTRY).data).people;
+    S._pendingPeople = (people.length || b.PEOPLE) ? { names: people, patch: b.PEOPLE || '' } : null;
+    queueNoteUpdates(b, true);
+    const line = displayText(reply) || 'Entry ready.';
+    addMsg('assistant', line);
+    if (S.messages[S.messages.length - 1]?.role === 'user') S.messages.push({ role: 'assistant', content: line });
+    saveDraft();
+    showSaveBar(b.ENTRY);
+  } catch(err) {
+    hideDots();
+    addSys(`error: ${friendlyError(err)}`);
+  } finally {
+    S._finalizing = false;
+    S.thinking = false;
+    document.getElementById('send-btn').disabled = false;
+    setStat('ready', `${S.backlog ? 'backlog' : 'ready'} — ${S.sessionDate}`);
+  }
+}
+
 // ── Send message ──────────────────────────────────────────────────────────────
+const WRITE_IT_UP_RE = /^(ok(ay)?[,.!\s]*)?(please\s+)?(write it up|write the entry|save it|wrap (it )?up|let'?s wrap( it)? up|finali[sz]e( it)?)[.!\s]*$/i;
+
 async function sendMsg() {
   const inp = document.getElementById('inp');
   const raw = inp.value;
   const txt = raw.trim();
   if (!txt || S.thinking) return;
 
-  if (!S.brief && BRIEF_RE.some(t => t.test(txt))) {
+  if (!S.brief && !S.reviewMode && BRIEF_RE.some(t => t.test(txt))) {
     S.brief = true;
+    S._pendingNote = briefNote();
     document.getElementById('brief-btn').classList.add('on');
     syncBriefBtn();
     addSys('brief mode on');
@@ -2883,181 +3012,54 @@ async function sendMsg() {
 
   inp.value = ''; inp.style.height = 'auto';
   addMsg('user', txt);
-  S.messages.push({ role: 'user', content: txt });
+  const ctx = buildTurnContext(txt);
+  S.messages.push(ctx ? { role: 'user', content: txt, ctx } : { role: 'user', content: txt });
   if (!S.reviewMode) S.verbatimInputs.push(raw);
   saveDraft();
+
+  // "write it up" goes straight to the entry; no conversational reply needed first
+  if (!S.reviewMode && WRITE_IT_UP_RE.test(txt) && S.messages.length > 4) {
+    await runFinalize();
+    return;
+  }
 
   S.thinking = true;
   document.getElementById('send-btn').disabled = true;
   setStat('thinking', '…');
   showDots();
 
+  let finalize = false;
   try {
-    // ── Session context windows ────────────────────────────────────────────────
-    // pinned window:  S.messages.slice(0, _pinnedContextCount)   — opening exchange, always sent verbatim
-    // live window:    S.messages.slice(-24)                       — recent turns, always sent verbatim
-    // drop zone:      messages between pinned and live            — compressed when large enough
-    // covered zone:   messages up to index _summaryCoversThrough  — already in _midSessionSummary
-    //
-    // Ledger extraction fires once 6+ messages have left the live window (batched to limit API calls). Until the job
-    // finishes, that unsummarized drop zone remains in callMessages so continuity has no gap.
-    // ─────────────────────────────────────────────────────────────────────────
-    const pinnedCount = S._pinnedContextCount;
-    const liveCount   = 24;
-    const dropEnd     = S.messages.length - liveCount; // exclusive: index where live window starts
-    const dropCount   = dropEnd - pinnedCount;          // number of messages currently in the drop zone
-
-    if (dropCount >= 6 && !S._compressing) {
-      const sessionDate = S.sessionDate;
-      if (!S._midSessionSummary) {
-        // First compression: summarize the entire current drop zone
-        S._compressing = true;
-        compressMiddle(S.messages.slice(pinnedCount, dropEnd)).then(summary => {
-          if (S.sessionDate !== sessionDate) return; // stale-session guard
-          S._midSessionSummary    = summary;
-          S._summaryCoversThrough = dropEnd - 1;
-          S._compressing          = false;
-        }).catch(err => {
-          console.warn('[compression] failed:', err.message);
-          S._compressing = false;
-        });
-      } else if (S._summaryCoversThrough !== null && dropEnd - 1 > S._summaryCoversThrough + 4) {
-        // Re-compression: new content has fallen into the drop zone since the last summary
-        S._compressing = true;
-        compressMiddle(S.messages.slice(S._summaryCoversThrough + 1, dropEnd)).then(async summary => {
-          if (S.sessionDate !== sessionDate) return; // stale-session guard
-          const appended = S._midSessionSummary + '\n\n---\n\n' + summary;
-          // Keep the temporary ledger bounded at roughly 1,500 tokens.
-          if (appended.length > 4500) {
-            try {
-              const recompressed = await callClaude(
-                [{ role: 'user', content: appended }],
-                'Merge these temporary session-ledger fragments into one compact ledger under FACTS AND EVENTS, FEELINGS AND WORDING, DECISIONS AND PREFERENCES, INSIGHTS SURFACED, OPEN, and FLAGGED TO SAVE. Preserve corrections, names, exact phrases that carry mood, and unresolved items. Merge duplicates. Stay under 1,500 tokens. Output only the ledger.',
-                false,
-                2000,
-              );
-              S._midSessionSummary = recompressed.trim();
-            } catch (err) {
-              console.warn('[compression] summary recompress failed, keeping appended:', err.message);
-              S._midSessionSummary = appended;
-            }
-          } else {
-            S._midSessionSummary = appended;
-          }
-          S._summaryCoversThrough = dropEnd - 1;
-          S._compressing          = false;
-        }).catch(err => {
-          console.warn('[compression] re-compression failed:', err.message);
-          S._compressing = false;
-        });
-      }
-    }
-
-    // Build call context: pinned window + live window; drop zone excluded
-    // Until the async ledger catches up, keep the unsummarized drop zone in the
-    // current call so a turn never disappears before being captured.
-    const coveredThrough = S._summaryCoversThrough ?? (pinnedCount - 1);
-    const unsummarized = dropCount > 0
-      ? S.messages.slice(Math.max(pinnedCount, coveredThrough + 1), dropEnd)
-      : [];
-    let callMessages = dropCount > 0
-      ? [...S.messages.slice(0, pinnedCount), ...unsummarized, ...S.messages.slice(-liveCount)]
-      : [...S.messages];
-
-    // Inject mid-session summary into the current user turn (persistent — not cleared after use,
-    // unlike _deepContext which is single-use). Prepended so context reads before the live message.
-    if (S._midSessionSummary) {
-      const last = callMessages[callMessages.length - 1];
-      callMessages = [
-        ...callMessages.slice(0, -1),
-        { role: 'user', content: `[TEMPORARY SESSION LEDGER — continuity context, not journal source text]\n${S._midSessionSummary}\n\n---\n\n${last.content}` },
-      ];
-    }
-
-    // Inject ephemeral deep context into the current user turn (not stored in S.messages)
-    if (S._deepContext) {
-      callMessages = [
-        ...callMessages.slice(0, -1),
-        { role: 'user', content: callMessages[callMessages.length - 1].content + '\n\n' + S._deepContext },
-      ];
-      S._deepContext = null;
-    }
-    const reply = await callClaude(callMessages, S.reviewMode ? S.reviewSystemPrompt : null, false, 8192);
+    const reply = await callClaude(
+      buildCallMessages(),
+      S.reviewMode ? { system: S.reviewSystemPrompt, effort: 'medium', maxTokens: 12000 } : { effort: 'low', maxTokens: 4000 },
+    );
     hideDots();
-    const entry        = S.reviewMode ? null : extractEntry(reply);
-    if (!S.reviewMode && !entry && reply.includes('<<<ENTRY_START>>>')) {
-      addSys('entry was cut off before it finished — say "write it up" to retry');
-    }
-    if (reply.includes('<<<READY_TO_FINALIZE>>>')) {
-      addSys('entry was not generated — say "write it up" to retry');
-    }
-    const review       = S.reviewMode ? extractReview(reply) : null;
-    const state        = extractState(reply);
-    const patterns     = extractPatterns(reply);
-    const goalsSummary = extractGoalsSummary(reply);
-    const insights     = extractChatInsights(reply);
-    const lessonsNew   = extractLessons(reply);
-    const threads      = extractThreads(reply);
-    const people       = extractPeople(reply);
-    const peopleNotes  = extractPeopleNotes(reply);
-    const evolution    = extractEvolution(reply);
-    const reflections  = extractReflections(reply);
-    const deepFetch = reply.includes('<<<FETCH_DEEP>>>');
-    // Strip all markers from displayed text
-    let disp = reply;
-    if (review)       disp = disp.replace(/<<<REVIEW_START>>>[\s\S]*?<<<REVIEW_END>>>/g, '').trim() || 'Review ready.';
-    if (entry)        disp = disp.slice(0, disp.indexOf('<<<ENTRY_START>>>')).trim() || 'Entry ready.';
-    if (state)        disp = disp.replace(/<<<STATE_START>>>[\s\S]*?<<<STATE_END>>>/g, '').trim();
-    if (patterns)     disp = disp.replace(/<<<PATTERNS_START>>>[\s\S]*?<<<PATTERNS_END>>>/g, '').trim();
-    if (goalsSummary) disp = disp.replace(/<<<GOALS_SUMMARY_START>>>[\s\S]*?<<<GOALS_SUMMARY_END>>>/g, '').trim();
-    if (insights)     disp = disp.replace(/<<<CHAT_INSIGHTS_START>>>[\s\S]*?<<<CHAT_INSIGHTS_END>>>/g, '').trim();
-    if (lessonsNew)   disp = disp.replace(/<<<LESSONS_START>>>[\s\S]*?<<<LESSONS_END>>>/g, '').trim();
-    if (threads)      disp = disp.replace(/<<<THREADS_START>>>[\s\S]*?<<<THREADS_END>>>/g, '').trim();
-    if (people)       disp = disp.replace(/<<<PEOPLE_START>>>[\s\S]*?<<<PEOPLE_END>>>/g, '').trim();
-    if (peopleNotes)  disp = disp.replace(/<<<PEOPLE_NOTES_START>>>[\s\S]*?<<<PEOPLE_NOTES_END>>>/g, '').trim();
-    if (evolution)    disp = disp.replace(/<<<EVOLUTION_START>>>[\s\S]*?<<<EVOLUTION_END>>>/g, '').trim();
-    if (reflections)  disp = disp.replace(/<<<REFLECTIONS_START>>>[\s\S]*?<<<REFLECTIONS_END>>>/g, '').trim();
-    disp = disp.replace(/<<<FETCH_DEEP>>>|<<<READY_TO_FINALIZE>>>/g, '').trim();
-    const dispContent = disp || 'Done.';
+    const b = extractBlocks(reply);
+    const dispContent = displayText(reply) || (b.REVIEW ? 'Review ready.' : 'Done.');
     addMsg('assistant', dispContent);
     S.messages.push({ role: 'assistant', content: dispContent });
-    // First exchange complete — session openers are no longer needed in the system prompt
-    if (S.messages.length === 2) S._cachedSysPrompt = null;
     saveDraft();
-    if (state) showStateBar(state);
-    // First bar in cascade: review bar (review mode) or entry bar (daily mode)
-    const firstBar = S.reviewMode ? review : entry;
-    // Queue order (daily):  entry → patterns → goals-summary → insights → people → people-notes → evolution → reflections
-    // Queue order (review): review → goals-summary → people-notes → people-profile
-    // Queue notes if an entry/review bar is first; otherwise set pending and show immediately
-    // Threads: if insights is also present in this response, threads are insights-dependent —
-    // do not save immediately. saveThreads() fires from saveInsights() on confirm.
-    // If insights is dismissed or discarded, _pendingThreads is cleared (thread is dropped).
-    // If no insights in this response, threads save immediately as before (fire-and-forget).
-    if (threads) { S._pendingThreads = threads; if (!insights) saveThreads(); }
-    if (patterns)     { if (firstBar) S._queuedPatterns     = patterns;     else S.pendingPatterns     = patterns; }
-    if (goalsSummary) { if (firstBar) S._queuedGoalsSummary = goalsSummary; else S.pendingGoalsSummary = goalsSummary; }
-    if (insights)     { if (firstBar) S._queuedInsights     = insights;     else S.pendingInsights     = insights; }
-    if (lessonsNew)   { if (firstBar) S._queuedLessons      = lessonsNew;   else S.pendingLessons      = lessonsNew; }
-    if (people)       { if (firstBar) S._queuedPeople       = people;       else S.pendingPeople       = people; }
-    if (peopleNotes)  { if (firstBar) S._queuedPeopleNotes  = peopleNotes;  else S.pendingPeopleNotes  = peopleNotes; }
-    if (evolution)    { if (firstBar) S._queuedEvolution    = evolution;    else S.pendingEvolution    = evolution; }
-    if (reflections)  { if (firstBar) S._queuedReflections  = reflections;  else S.pendingReflections  = reflections; }
-    if (review) showReviewBar(review);
-    else if (entry) showSaveBar(entry);
-    if (!firstBar) { advanceCascade(); updatePendingBadge(); }
-    setStat('ready', S.reviewMode ? `review — ${S.sessionDate}` : `ready — ${S.sessionDate}`);
-    // Trigger deep context fetch in background if signaled
-    if (deepFetch && !S.deepFetched) {
-      S.deepFetched = true;
-      setStat('thinking', 'pulling more context…');
-      fetchDeepEntries().then(deepEntries => {
-        if (deepEntries.length) {
-          S._deepContext = 'DEEPER CONTEXT\n' + deepEntries.map(e => `--- ${e.date} ---\n${compressEntry(e.content)}`).join('\n\n');
-          addSys('deeper context loaded');
-        }
-        setStat('ready', `ready — ${S.sessionDate}`);
-      }).catch(() => setStat('ready', `ready — ${S.sessionDate}`));
+
+    if (S.reviewMode) {
+      // Review order: review → goals-summary → people-notes; people profile saves with the review
+      if (b.PEOPLE) S._pendingPeople = { names: [], patch: b.PEOPLE };
+      queueNoteUpdates({ GOALS_SUMMARY: b.GOALS_SUMMARY, PEOPLE_NOTES: b.PEOPLE_NOTES }, !!b.REVIEW);
+      if (b.REVIEW) showReviewBar(b.REVIEW);
+      else { advanceCascade(); updatePendingBadge(); }
+      setStat('ready', `review — ${S.sessionDate}`);
+    } else {
+      finalize = reply.includes('<<<READY_TO_FINALIZE>>>') || !!b.ENTRY;
+      setStat('ready', `${S.backlog ? 'backlog' : 'ready'} — ${S.sessionDate}`);
+      if (reply.includes('<<<FETCH_DEEP>>>') && !S.deepFetched) {
+        S.deepFetched = true;
+        fetchDeepEntries().then(deepEntries => {
+          if (deepEntries.length) {
+            S._deepContext = 'DEEPER CONTEXT (entries 4 to 10 days back)\n' + deepEntries.map(e => `--- ${e.date} ---\n${compressEntry(e.content)}`).join('\n\n');
+            addSys('deeper context loaded');
+          }
+        }).catch(() => {});
+      }
     }
   } catch(err) {
     hideDots();
@@ -3067,24 +3069,24 @@ async function sendMsg() {
     S.thinking = false;
     document.getElementById('send-btn').disabled = false;
   }
+  if (finalize) await runFinalize();
 }
 
 // ── New session ───────────────────────────────────────────────────────────────
-function newSess() {
-  const hasPending = S.pendingPatterns || S.pendingGoalsSummary || S.pendingInsights ||
-    S.pendingLessons || S.pendingPeople || S.pendingPeopleNotes || S.pendingEvolution || S.pendingReflections;
-  if (hasPending) {
-    _pendingClearPrompt();
+// nextDate: start a backlog session for that past day instead of today.
+function newSess(nextDate = null) {
+  if (pendingNotes().length) {
+    _pendingClearPrompt(nextDate);
     return;
   }
   if (S.messages.length > 0) {
-    inlineConfirm('clear this session?', _clearAndStart);
+    inlineConfirm(nextDate ? `clear this session and log ${nextDate}?` : 'clear this session?', () => _clearAndStart(nextDate));
     return;
   }
-  _clearAndStart();
+  _clearAndStart(nextDate);
 }
 
-function _clearAndStart() {
+function resetSessionState() {
   S.messages = []; S.pendingEntry = null; S.pendingPath = null; S.pendingVerbatimCount = null; S.pendingState = null;
   S.verbatimInputs = []; S._verbatimCommittedCount = 0;
   S.brief = false; S.existingEntry = null; S.recentEntries = []; S.stateOfMiles = null;
@@ -3094,64 +3096,57 @@ function _clearAndStart() {
   S.threads = null; S._pendingThreads = null;
   S.pendingGoalsSummary = null; S._queuedGoalsSummary = null;
   S.deepFetched = false; S._queuedPatterns = null;
-  S.peopleProfile = null; S.pendingPeople = null; S._queuedPeople = null;
+  S.peopleProfile = null; S._pendingPeople = null;
   S.peopleNotes = null; S.pendingPeopleNotes = null; S._queuedPeopleNotes = null;
   S.evolution = null; S.pendingEvolution = null; S.evoTrigger = false; S._queuedEvolution = null;
-  S.reflections = null; S.pendingReflections = null; S._queuedReflections = null;
+  S.reflections = null; S.pendingReflections = null;
   S.reviewMode = false; S.pendingReview = null; S.existingReview = null; S.reviewLog = null;
-  S._reviewFired = false; S._reviewRunning = false; S._deepContext = null; S._cachedSysPrompt = null;
-  S.reviewSystemPrompt = null;
-  S._midSessionSummary = null; S._summaryCoversThrough = null; S._compressing = false;
+  S._deepContext = null; S._cachedSysPrompt = null; S.reviewSystemPrompt = null;
+  S._injected = new Set(); S._injectedChars = 0; S._pendingNote = null; S._finalizing = false;
   S._fileVersions = Object.create(null);
-  document.getElementById('pat-bar').classList.remove('show');
-  document.getElementById('pat-st').className = '';
-  document.getElementById('goals-summary-bar').classList.remove('show');
-  document.getElementById('goals-summary-st').className = '';
-  document.getElementById('insights-bar').classList.remove('show');
-  document.getElementById('insights-st').className = '';
-  document.getElementById('lessons-bar').classList.remove('show');
-  document.getElementById('lessons-st').className = '';
-  document.getElementById('state-bar').classList.remove('show');
-  document.getElementById('state-st').className = '';
-  document.getElementById('people-bar').classList.remove('show');
-  document.getElementById('people-st').className = '';
-  document.getElementById('people-notes-bar').classList.remove('show');
-  document.getElementById('people-notes-st').className = '';
-  document.getElementById('evo-bar').classList.remove('show');
-  document.getElementById('evo-st').className = '';
-  document.getElementById('reflections-bar').classList.remove('show');
-  document.getElementById('reflections-st').className = '';
+}
+
+function _clearAndStart(nextDate = null) {
+  resetSessionState();
+  ['pat', 'goals-summary', 'insights', 'lessons', 'state', 'people', 'people-notes', 'evo', 'reflections', 'review', 'save'].forEach(id => {
+    document.getElementById(`${id}-bar`)?.classList.remove('show');
+    const st = document.getElementById(`${id}-st`);
+    if (st) st.className = '';
+  });
   updatePendingBadge();
   document.getElementById('brief-btn').classList.remove('on');
   syncBriefBtn();
   document.getElementById('review-btn').classList.remove('on');
   const ri = document.getElementById('review-ind');
   if (ri) ri.classList.remove('on');
-  document.getElementById('review-bar').classList.remove('show');
-  document.getElementById('review-st').className = '';
   resetChat('<div id="chat-empty"><span id="chat-empty-day"></span></div>');
-  document.getElementById('save-bar').classList.remove('show');
-  document.getElementById('save-st').className = '';
   document.getElementById('save-go').disabled = false;
-  _initSessionMeta();
+  _initSessionMeta(nextDate);
   startSess();
 }
 
-function _initSessionMeta() {
+// backlogDate: a past day being logged today. Otherwise today (or yesterday before 3am).
+function _initSessionMeta(backlogDate = null) {
   const today = todayManila();
-  if (hourManila() < 3) {
-    const [y, m, d] = today.split('-').map(Number);
-    S.sessionDate = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Manila', year: 'numeric', month: '2-digit', day: '2-digit',
-    }).format(new Date(Date.UTC(y, m - 1, d - 1)));
+  S.enteredDate = today;
+  if (backlogDate && backlogDate < today) {
+    S.sessionDate = backlogDate;
+  } else if (hourManila() < 3) {
+    S.sessionDate = daysAgo(today, 1);
   } else {
     S.sessionDate = today;
   }
+  S.backlog = !!backlogDate && backlogDate < today;
   const [y, m, d] = S.sessionDate.split('-').map(Number);
   const sessionDt = new Date(Date.UTC(y, m - 1, d));
   S.sessionDow = dowManila(sessionDt);
   S.sessionDay = dayIndexManila(sessionDt);
-  document.getElementById('wm-date').textContent = fmtDisplayDate(S.sessionDate);
+  syncSessionHeader();
+}
+
+function syncSessionHeader() {
+  const wm = document.getElementById('wm-date');
+  if (wm) wm.textContent = S.backlog ? `${fmtDisplayDate(S.sessionDate)} · backlog` : fmtDisplayDate(S.sessionDate);
   const emptyDay = document.getElementById('chat-empty-day');
   if (emptyDay) emptyDay.textContent = S.sessionDow;
   ensureDaySep(S.sessionDate);
@@ -3180,25 +3175,36 @@ function fetchTodayEntry() {
   return fetchManagedFile('daily', { date: S.sessionDate });
 }
 
-// ── Compress entry: YAML frontmatter + AI-readable summary ───────────────────
+// ── Compress entry: short health line, flags, first narrative paragraph ──────
+// Scores and reflections reach the prompt through the trend tables instead.
 function compressEntry(content) {
   if (!content) return '';
+  const d = readDaily(content);
   const parts = [];
-  if (content.startsWith('---')) {
-    const end = content.indexOf('\n---', 3);
-    if (end !== -1) parts.push(content.slice(0, end + 4));
-  }
+  const h = d.health;
+  const hm = m => `${Math.floor(m / 60)}h ${m % 60}m`;
+  const health = [
+    h.sleep_score !== null && `sleep score ${h.sleep_score}`,
+    h.sleep_duration !== null && `slept ${hm(h.sleep_duration)}`,
+    h.SPO2_minimimum !== null && `SpO2 low ${h.SPO2_minimimum}%`,
+    h.RHR !== null && `RHR ${h.RHR}`,
+    h.HRV !== null && `HRV ${h.HRV}`,
+    h.strain !== null && `strain ${h.strain}`,
+    h.steps !== null && `steps ${h.steps}`,
+  ].filter(Boolean);
+  if (health.length) parts.push(`health: ${health.join(', ')}`);
+  if (d.flags.length) parts.push(`flags: ${d.flags.join('; ')}`);
   const narrative = extractMarkdownSection(content, 'Narrative');
   if (narrative) {
     const paraEnd = narrative.indexOf('\n\n');
-    const para = paraEnd !== -1 ? narrative.slice(0, paraEnd) : narrative.slice(0, 400);
-    if (para) parts.push('## Narrative\n' + para);
+    const para = paraEnd !== -1 ? narrative.slice(0, paraEnd) : narrative.slice(0, 600);
+    if (para) parts.push(para);
   } else {
     // Earlier schema-v3 entries use ## Summary
     const summary = extractMarkdownSection(content, 'Summary');
-    if (summary) parts.push('## Summary\n' + summary.slice(0, 1600));
+    if (summary) parts.push(summary.slice(0, 1600));
   }
-  return parts.join('\n\n') || content.slice(0, 500);
+  return parts.join('\n') || (d.fm.found ? d.fm.body : content).slice(0, 500);
 }
 
 function fetchGoals()         { return fetchManagedFile('goalsSummary'); }
@@ -3303,62 +3309,23 @@ function fetchStateOfMiles() {
   return fetchManagedFile('state');
 }
 
-// ── Parse graymatter scores from YAML frontmatter ────────────────────────────
+// ── Graymatter scores (0–100) from a daily entry ─────────────────────────────
+// Flat properties first; older entries' nested 1–5 graymatter block × 20.
 function parseGraymatter(content) {
-  if (!content || !content.startsWith('---')) return null;
-  const end = content.indexOf('\n---', 3);
-  if (end === -1) return null;
-  const yaml = content.slice(3, end);
-
-  const gmIdx = yaml.indexOf('graymatter:');
-  if (gmIdx === -1) return null;
-  const gmSection = yaml.slice(gmIdx + 11);
-
-  const labelMap = {
-    energy:        'Energy',
-    pain:          'Pain/Inflammation',
-    sleep_quality: 'Sleep Quality',
-    diet:          'Diet Adherence',
-    hydration:     'Hydration',
-    mood:          'Mood',
-    anxiety:       'Anxiety',
-    motivation:    'Motivation',
-    social:        'Social Connection',
-    clarity:       'Cognitive Clarity',
-  };
-
-  const scores = {};
-  for (const line of gmSection.split('\n')) {
-    const m = line.match(/^\s{2}(\w+):\s*(\d)/);
-    if (!m) continue;
-    const label = labelMap[m[1]];
-    if (label) scores[label] = parseInt(m[2]);
-  }
-  return Object.keys(scores).length ? scores : null;
+  if (!content) return null;
+  const { scores } = readDaily(content);
+  const out = {};
+  for (const [mk, , label] of SCORE_FIELDS) if (scores[mk] !== null) out[label] = scores[mk];
+  return Object.keys(out).length ? out : null;
 }
 
-// ── Parse reflection block from YAML frontmatter ─────────────────────────────
+// ── Reflection text from a daily entry (property link aliases, nested fallback) ─
 function parseReflection(content) {
-  const fm = content.match(/^---\n([\s\S]*?)\n---/);
-  if (!fm) return null;
-  const yaml = fm[1];
-  const refIdx = yaml.indexOf('reflection:');
-  if (refIdx === -1) return null;
-  const block = yaml.slice(refIdx);
-
-  const gratitude = [];
-  const gratMatch = block.match(/gratitude:\s*\n((?:[ \t]+-[^\n]*\n?)+)/);
-  if (gratMatch) {
-    for (const m of gratMatch[1].matchAll(/- (.+)/g)) gratitude.push(m[1].trim().replace(/^"|"$/g, ''));
-  }
-  const wins = [];
-  const winsMatch = block.match(/wins:\s*\n((?:[ \t]+-[^\n]*\n?)+)/);
-  if (winsMatch) {
-    for (const m of winsMatch[1].matchAll(/- (.+)/g)) wins.push(m[1].trim().replace(/^"|"$/g, ''));
-  }
-  const memMatch = block.match(/memory:\s*"?([^"\n]+)"?/);
-  const memory = memMatch ? memMatch[1].trim() : null;
-
+  if (!content) return null;
+  const { reflections: r } = readDaily(content);
+  const gratitude = r.gratitude ? [r.gratitude] : [];
+  const wins = r.win ? [r.win] : [];
+  const memory = r.memory || null;
   return (gratitude.length || wins.length || memory) ? { gratitude, wins, memory } : null;
 }
 
@@ -3368,30 +3335,27 @@ function buildReflectionTrend(entries) {
     .map(e => ({ date: e.date, r: parseReflection(e.content) }))
     .filter(e => e.r);
   if (!rows.length) return '';
-  const lines = rows.map(({ date, r }) => {
-    const g = r.gratitude.slice(0, 2).join('; ') || '—';
-    const w = r.wins.slice(0, 1)[0] || '—';
-    return `${date}: grateful for [${g}] · win: [${w}] · memory: [${r.memory || '—'}]`;
-  });
+  const lines = rows.map(({ date, r }) =>
+    `${date}: grateful for [${r.gratitude[0] || '—'}] · win: [${r.wins[0] || '—'}] · memory: [${r.memory || '—'}]`);
   return `RECENT REFLECTION (last ${rows.length} days)\n${lines.join('\n')}`;
 }
 
-// ── Build graymatter trend string for system prompt ───────────────────────────
+// ── Build graymatter trend string for system prompt (her 1–5 scale) ─────────
 function buildGraymatterTrend(entries) {
   const rows = entries
     .map(e => ({ date: e.date, scores: parseGraymatter(e.content) }))
     .filter(e => e.scores);
   if (!rows.length) return '';
   const lines = rows.map(({ date, scores }) =>
-    `${date}: ` + Object.entries(scores).map(([k, v]) => `${k} ${v}/5`).join(' · ')
+    `${date}: ` + Object.entries(scores).map(([k, v]) => `${k} ${Math.round(v / 2) / 10}/5`).join(' · ')
   );
-  return `RECENT GRAYMATTER (last ${rows.length} days)\n${lines.join('\n')}`;
+  return `RECENT GRAYMATTER (last ${rows.length} days, 1–5 scale)\n${lines.join('\n')}`;
 }
 
 // ── Load session context — used at start + on draft restore ──────────────────
 async function loadSessionContext() {
   const lockFired = S.sessionDate !== todayManila();
-  const [existing, recentEntries, stateOfMiles, goals, patterns, chatInsights, lessons, threads, peopleProfile, peopleNotes, evolution, reviewLog] = await Promise.all([
+  const [existing, recentEntries, stateOfMiles, goals, patterns, chatInsights, lessons, threads, peopleProfile, peopleNotes, evolution, reviewLog, reflections] = await Promise.all([
     fetchTodayEntry(),
     fetchRecentEntries(lockFired ? 4 : 3),
     fetchStateOfMiles(),
@@ -3404,6 +3368,7 @@ async function loadSessionContext() {
     fetchPeopleNotes(),
     fetchEvolution(),
     fetchReviewLog(),
+    fetchReflections(),
   ]);
   S.existingEntry = existing;
   S.recentEntries = recentEntries;
@@ -3417,8 +3382,39 @@ async function loadSessionContext() {
   S.peopleNotes   = peopleNotes;
   S.evolution     = evolution;
   S.reviewLog     = reviewLog;
-  S.evoTrigger    = _computeEvoTrigger(evolution);
+  S.reflections   = reflections;
+  S.evoTrigger    = !S.backlog && _computeEvoTrigger(evolution);
   if (S.evoTrigger) { try { localStorage.setItem('ar_evo_offered', S.sessionDate); } catch(e) {} }
+}
+
+// ── Opening message (openers live here, not in the cached system prompt) ──────
+function buildOpening(existing) {
+  const h = hourManila();
+  const hDisplay = `${h % 24}:00`;
+  let intro;
+  if (S.backlog) {
+    intro = `Start a backlog journal session for ${S.sessionDow}, ${S.sessionDate}. Miles is logging that day now, on ${S.enteredDate} at ${hDisplay} Manila time. Open with something like "Let's do ${S.sessionDow}. What do you remember?" and ask for that day's Bevel data.`;
+  } else {
+    const lockFired = S.sessionDate !== todayManila();
+    const timeHint = lockFired
+      ? `late night in Manila, writing the entry for ${S.sessionDate} (the day just ended)`
+      : `${hDisplay} (${h < 8 ? 'early morning' : h >= 22 ? 'late night' : h >= 18 ? 'evening' : h >= 12 ? 'afternoon' : 'morning'})`;
+    intro = `Start the journal session. It is ${timeHint} in Manila.
+
+OPENERS (pick one that fits the hour and her energy, or say something in the same spirit):
+Morning (before 12:00): "Good morning. How's your soul before your personality fully loads?" / "Morning. What feels true before the day gets loud?" / "Early start. What's been happening?" (before 8:00)
+Afternoon (12:00 to 17:59): "Good afternoon. What's been taking up space so far?" / "Afternoon. Are we okay, pretending to be okay, or still gathering data?"
+Evening (18:00 to 21:59): "Early evening. What stuck with you today?" / "Evening. What are we debriefing tonight?" / "Walk me through it."
+Late night (22:00 and after): "Late night check-in. What feels heavier after dark?" / "Still up. Is this insight, anxiety, or a surprise third thing?"
+Anytime: "Ready when you are."`;
+  }
+  if (!existing) return intro;
+  return `${intro}
+
+${S.sessionDate} already has an entry. Treat this as a continuation of the same day; the final entry will cover the whole day. Scores below are on her 1–5 scale.
+
+EXISTING ENTRY:
+${entryForModel(existing)}`;
 }
 
 // ── Start session ─────────────────────────────────────────────────────────────
@@ -3428,67 +3424,23 @@ async function startSess() {
   document.getElementById('send-btn').disabled = true;
   showDots();
 
-  const lockFired = S.sessionDate !== todayManila();
-  const h = hourManila();
-  const hDisplay = (h === 0 || h === 24) ? '0:00' : `${h % 24}:00`;
-  const timeHint = lockFired
-    ? `late night in Manila — writing the entry for ${S.sessionDate} (the day just ended)`
-    : `${hDisplay} (${h < 8 ? 'early morning' : h >= 22 ? 'late night' : h >= 18 ? 'evening' : 'daytime'})`;
-
   try {
-    // Fetch today's entry + recent days + state doc + goals + patterns + chat insights + people + evolution + review log in parallel
-    // When date lock fired, fetch 4 days back — today's slot is empty by definition, so pull an extra day for context
-    const [existing, recentEntries, stateOfMiles, goals, patterns, chatInsights, lessons, threads, peopleProfile, peopleNotes, evolution, reviewLog] = await Promise.all([
-      fetchTodayEntry(),
-      fetchRecentEntries(lockFired ? 4 : 3),
-      fetchStateOfMiles(),
-      fetchGoals(),
-      fetchPatterns(),
-      fetchChatInsights(),
-      fetchLessons(),
-      fetchThreads(),
-      fetchPeopleProfile(),
-      fetchPeopleNotes(),
-      fetchEvolution(),
-      fetchReviewLog(),
-    ]);
-    S.existingEntry  = existing;
-    S.recentEntries  = recentEntries;
-    S.stateOfMiles   = stateOfMiles;
-    S.goals          = goals;
-    S.patterns       = patterns;
-    S.chatInsights   = chatInsights;
-    S.lessons        = lessons;
-    S.threads        = threads;
-    S.peopleProfile  = peopleProfile;
-    S.peopleNotes    = peopleNotes;
-    S.evolution      = evolution;
-    S.reviewLog      = reviewLog;
-    S.evoTrigger     = _computeEvoTrigger(evolution);
-    if (S.evoTrigger) { try { localStorage.setItem('ar_evo_offered', S.sessionDate); } catch(e) {} }
-
-    const openingContent = existing
-      ? `Start the journal session. It is ${timeHint} in Manila. Today already has an entry — load it as context and treat this as a continuation of the same day. When producing the final entry, update the structured summary and metrics to reflect the full day. Do not reproduce the ## Verbatim section; the app preserves it and appends new user submissions separately.
-
-EXISTING ENTRY:
-${stripGeneratedVerbatim(existing)}`
-      : `Start the journal session. It is ${timeHint} in Manila.`;
-
-    const opening = [{ role: 'user', content: openingContent }];
-    const reply = await callClaude(opening);
+    await loadSessionContext();
+    const openingContent = buildOpening(S.existingEntry);
+    const reply = await callClaude([{ role: 'user', content: openingContent }], { effort: 'low', maxTokens: 2000 });
     hideDots();
 
-    if (existing) {
-      addSys("today's entry loaded — continuing from earlier");
-    }
+    if (S.existingEntry) addSys(`${S.backlog ? 'entry for ' + S.sessionDate : "today's entry"} loaded — continuing from earlier`);
+    else if (S.backlog) addSys(`backlog — writing the entry for ${S.sessionDate}`);
 
-    addMsg('assistant', reply);
+    const disp = displayText(reply) || reply;
+    addMsg('assistant', disp);
     S.messages = [
       { role: 'user', content: openingContent },
-      { role: 'assistant', content: reply },
+      { role: 'assistant', content: disp },
     ];
     saveDraft();
-    setStat('ready', `ready — ${S.sessionDate}`);
+    setStat('ready', `${S.backlog ? 'backlog' : 'ready'} — ${S.sessionDate}`);
   } catch(err) {
     hideDots();
     addSys(`could not connect: ${friendlyError(err)}`);
@@ -3502,8 +3454,15 @@ ${stripGeneratedVerbatim(existing)}`
 // ── Draft restore ─────────────────────────────────────────────────────────────
 function restoreDraft(draft) {
   const mins = Math.round((Date.now() - draft.ts) / 60000);
+  resetSessionState();
   S.messages    = draft.messages;
   S.sessionDate = draft.date || S.sessionDate;
+  S.backlog     = !!draft.backlog;
+  S.enteredDate = todayManila();
+  const [y, m, d] = S.sessionDate.split('-').map(Number);
+  const sessionDt = new Date(Date.UTC(y, m - 1, d));
+  S.sessionDow = dowManila(sessionDt);
+  S.sessionDay = dayIndexManila(sessionDt);
   S.brief       = draft.brief || false;
   S.verbatimInputs = Array.isArray(draft.verbatimInputs)
     ? draft.verbatimInputs.filter(input => typeof input === 'string')
@@ -3512,23 +3471,16 @@ function restoreDraft(draft) {
     Number.isInteger(draft.verbatimCommittedCount) ? draft.verbatimCommittedCount : 0,
     S.verbatimInputs.length,
   );
-  S._midSessionSummary = draft.midSessionSummary || null;
-  // _summaryCoversThrough is stored as a pre-reload absolute session index, which is no longer
-  // valid after reload since S.messages is only the last 28 messages of the old session.
-  // Recalculate as a best-effort starting point: treat the restored live window boundary
-  // (messages beyond pinnedCount that are now accessible) as the new covered floor.
-  // Re-compression after reload will only target newly dropped content from this point forward.
-  S._summaryCoversThrough = draft.midSessionSummary
-    ? Math.max(-1, draft.messages.length - 24 - 1)
-    : null;
+  S._injected = new Set(Array.isArray(draft.injected) ? draft.injected : []);
+  S._injectedChars = Number(draft.injectedChars) || 0;
   document.getElementById('brief-btn').classList.toggle('on', S.brief);
   syncBriefBtn();
-  document.getElementById('wm-date').textContent = fmtDisplayDate(S.sessionDate);
   resetChat();
+  syncSessionHeader();
 
   // Show only last 3 exchanges for clean restore, collapse earlier
   const allMsgs = S.messages.filter(m =>
-    !(m.role === 'user' && m.content.startsWith('Start the journal session'))
+    !(m.role === 'user' && /^Start (the|a backlog) journal session/.test(m.content))
   );
   const recent  = allMsgs.slice(-6); // last 3 pairs
   const earlier = allMsgs.slice(0, -6);
@@ -3537,20 +3489,9 @@ function restoreDraft(draft) {
     addSys(`${Math.floor(earlier.length / 2)} earlier exchange${earlier.length > 2 ? 's' : ''} hidden`);
   }
 
-  addSys(`draft from ${mins < 1 ? 'just now' : mins + 'm ago'} — continue or tap new`);
+  addSys(`${S.backlog ? `backlog draft for ${S.sessionDate}` : 'draft'} from ${mins < 1 ? 'just now' : mins + 'm ago'} — continue or tap new`);
 
-  recent.forEach(m => {
-    if (m.role === 'user') {
-      addMsg('user', m.content, null);
-    } else if (m.role === 'assistant') {
-      const markerRe = /<<<(ENTRY_START|REVIEW_START|PATTERNS_START|CHAT_INSIGHTS_START|LESSONS_START|GOALS_SUMMARY_START|PEOPLE_START|PEOPLE_NOTES_START|EVOLUTION_START|REFLECTIONS_START)>>>/;
-      const markerIdx = m.content.search(markerRe);
-      const disp = markerIdx !== -1
-        ? (m.content.slice(0, markerIdx).trim() || 'Content was ready.')
-        : m.content;
-      addMsg('assistant', disp, null);
-    }
-  });
+  recent.forEach(m => addMsg(m.role, m.role === 'assistant' ? (displayText(m.content) || 'Content was ready.') : m.content, null));
 
   setStat('thinking', 'restoring context…');
   S.thinking = true;
@@ -3576,6 +3517,17 @@ function init() {
     setStat('', 'setup required');
     addSys('tap ⚙ to enter your API keys');
     openCfg();
+    return;
+  }
+
+  // Entries → "Continue in Chat" on a past day opens a backlog session for it
+  let handoff = null;
+  try { handoff = sessionStorage.getItem('ar_backlog'); sessionStorage.removeItem('ar_backlog'); } catch(e) {}
+  if (handoff && /^\d{4}-\d{2}-\d{2}$/.test(handoff) && handoff < S.enteredDate) {
+    const draft = loadDraft(handoff);
+    if (draft && draft.messages.length > 2) { restoreDraft(draft); return; }
+    _initSessionMeta(handoff);
+    startSess();
     return;
   }
 
@@ -3749,18 +3701,10 @@ async function fetchDashEntries(days) {
 }
 
 function parseDashBooleans(content) {
-  if (!content || !content.startsWith('---')) return {};
-  const end = content.indexOf('\n---', 3);
-  if (end === -1) return {};
-  const yaml = content.slice(3, end);
-  const gmIdx = yaml.indexOf('graymatter:');
-  if (gmIdx === -1) return {};
-  const gm = yaml.slice(gmIdx + 11);
+  if (!content) return {};
+  const { bools } = readDaily(content);
   const result = {};
-  for (const line of gm.split('\n')) {
-    const m = line.match(/^\s{2}(medications|alcohol|wind_down):\s*(true|false)/);
-    if (m) result[m[1]] = m[2] === 'true';
-  }
+  for (const k of BOOL_FIELDS) if (bools[k] !== null) result[k] = bools[k];
   return result;
 }
 
@@ -3824,8 +3768,8 @@ function computeTrend(entries, metric) {
   const half = Math.floor(vals.length / 2);
   const early = vals.slice(0, half).reduce((a, b) => a + b, 0) / half;
   const late  = vals.slice(-half).reduce((a, b) => a + b, 0) / half;
-  if (late - early > 0.4) return '↑';
-  if (early - late > 0.4) return '↓';
+  if (late - early > 8) return '↑';
+  if (early - late > 8) return '↓';
   return '→';
 }
 
@@ -3856,7 +3800,7 @@ function computeCorrelations(entries) {
     const avgW  = w.reduce((s, p) => s + p.next, 0) / w.length;
     const avgWo = wo.reduce((s, p) => s + p.next, 0) / wo.length;
     const delta = Math.round((avgW - avgWo) * 10) / 10;
-    if (Math.abs(delta) >= 0.4) results.push({ label, delta, n: pairs.length });
+    if (Math.abs(delta) >= 8) results.push({ label, delta, n: pairs.length });
   }
 
   correlate('alcohol',   'Energy',        'Alcohol → next-day energy');
@@ -3884,9 +3828,9 @@ function makePentagonSvg(values, labels) {
   const n = values.length;
   const angles = Array.from({ length: n }, (_, i) => ((i * (360 / n)) - 90) * Math.PI / 180);
 
-  const gridLines = [1, 2, 3, 4, 5].map(v => {
+  const gridLines = [20, 40, 60, 80, 100].map(v => {
     const pts = angles.map(a => {
-      const d = (v / 5) * r;
+      const d = (v / 100) * r;
       return `${(cx + d * Math.cos(a)).toFixed(1)},${(cy + d * Math.sin(a)).toFixed(1)}`;
     });
     return `<polygon points="${pts.join(' ')}" fill="none" stroke="#1e1e1e" stroke-width="1"/>`;
@@ -3897,7 +3841,7 @@ function makePentagonSvg(values, labels) {
   ).join('');
 
   const dataPts = values.map((v, i) => {
-    const d = ((v || 0) / 5) * r;
+    const d = ((v || 0) / 100) * r;
     return `${(cx + d * Math.cos(angles[i])).toFixed(1)},${(cy + d * Math.sin(angles[i])).toFixed(1)}`;
   });
   const dataPolygon = `<polygon points="${dataPts.join(' ')}" fill="rgba(78,205,180,0.15)" stroke="#4ecdb4" stroke-width="1.5"/>`;
@@ -3911,7 +3855,7 @@ function makePentagonSvg(values, labels) {
   }).join('');
 
   const valid = values.filter(v => v != null && v > 0);
-  const avg = valid.length ? (valid.reduce((a, b) => a + b, 0) / valid.length).toFixed(1) : '—';
+  const avg = valid.length ? Math.round(valid.reduce((a, b) => a + b, 0) / valid.length) : '—';
   const centerEl = `<text x="${cx}" y="${cy}" text-anchor="middle" dominant-baseline="middle" fill="#e9e9e9" font-family="Fraunces,serif" font-size="20" font-style="normal">${avg}</text>`;
 
   return `<svg viewBox="0 0 220 220" width="100%" style="max-width:220px;display:block">${gridLines}${axisLines}${dataPolygon}${labelEls}${centerEl}</svg>`;
@@ -3925,7 +3869,7 @@ function makeSparklineSvg(values) {
   values.forEach((v, i) => {
     if (v == null) return;
     const x = (i / (values.length - 1)) * w;
-    const y = h - ((v - 1) / 4) * (h - 4) - 2;
+    const y = h - (v / 100) * (h - 4) - 2;
     pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
   });
   return `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" class="metric-spark"><polyline points="${pts.join(' ')}" fill="none" stroke="#4ecdb4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
@@ -3943,16 +3887,18 @@ async function callHaiku(systemPrompt, userMessage) {
       'anthropic-dangerous-direct-browser-access': 'true',
     },
     body: JSON.stringify({
-      model: 'claude-haiku-4-5-20251001',
-      max_tokens: 800,
+      model: MODELS.light,
+      max_tokens: 2000,
+      output_config: { effort: 'low' },
       system: systemPrompt,
       messages: [{ role: 'user', content: userMessage }],
     }),
   });
   if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.error?.message || `API error ${r.status}`); }
   const data = await r.json();
-  if (!data.content?.[0]?.text) throw new Error('empty response');
-  return data.content[0].text;
+  const text = (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
+  if (!text) throw new Error('empty response');
+  return text;
 }
 
 function parseDashInsights(text) {
@@ -4050,8 +3996,8 @@ BLIND_SPOT: [One sentence. What she's consistently avoiding, not naming, or trea
 
   const userMessage = `${entryCount} entries logged in this period.
 
-PHYSICAL (avg/5): ${physical}
-MENTAL (avg/5): ${mental}
+PHYSICAL (avg/100): ${physical}
+MENTAL (avg/100): ${mental}
 
 BEHAVIORAL CORRELATIONS:
 ${corrLines}
@@ -4107,17 +4053,17 @@ function renderDash(entries, people, patternsContent, evoEntries, insights) {
   // Pentagon values — inverted metrics: high pain/anxiety = low score visually
   const physVals = physMetrics.map(m => {
     const v = avgs[m.key];
-    return v != null ? (m.invert ? parseFloat((6 - v).toFixed(1)) : v) : null;
+    return v != null ? (m.invert ? 100 - v : v) : null;
   });
   const mentVals = mentMetrics.map(m => {
     const v = avgs[m.key];
-    return v != null ? (m.invert ? parseFloat((6 - v).toFixed(1)) : v) : null;
+    return v != null ? (m.invert ? 100 - v : v) : null;
   });
 
   function metricBarColor(val) {
     if (val == null) return '';
-    if (val <= 2.0) return ' low';
-    if (val <= 3.0) return ' mid';
+    if (val <= 40) return ' low';
+    if (val <= 60) return ' mid';
     return '';
   }
 
@@ -4125,9 +4071,9 @@ function renderDash(entries, people, patternsContent, evoEntries, insights) {
     const val    = avgs[m.key];
     const trend  = computeTrend(entries, m.key);
     const sparks = computeSparkValues(entries, m.key);
-    const pct    = val != null ? Math.round((val / 5) * 100) : 0;
+    const pct    = val != null ? Math.round(val) : 0;
     const tClass = trend === '↑' ? 'up' : trend === '↓' ? 'down' : '';
-    const dispVal = m.invert && val != null ? (6 - val).toFixed(1) : (val != null ? val : '—');
+    const dispVal = val != null ? Math.round(m.invert ? 100 - val : val) : '—';
     return `<div class="metric-row">
       <div class="metric-name">${m.label}</div>
       <div class="metric-bar-wrap"><div class="metric-bar${metricBarColor(val)}" style="width:${pct}%"></div></div>
@@ -4146,13 +4092,13 @@ function renderDash(entries, people, patternsContent, evoEntries, insights) {
 
   // Almanac cells
   const almanacCells = heatmap.map(day => {
-    const intensity = day.avg != null ? (day.avg - 1) / 4 : 0;
+    const intensity = day.avg != null ? day.avg / 100 : 0;
     const bg = day.avg != null
       ? `rgba(78,205,180,${(0.08 + intensity * 0.55).toFixed(2)})`
       : 'var(--surface)';
     return `<div class="almanac-day">
       <div class="almanac-label">${day.label}</div>
-      <div class="almanac-cell" style="background:${bg}" title="${day.avg != null ? day.avg + '/5' : 'no data'}"></div>
+      <div class="almanac-cell" style="background:${bg}" title="${day.avg != null ? day.avg + '/100' : 'no data'}"></div>
       <div class="almanac-val">${day.avg != null ? day.avg : '—'}</div>
     </div>`;
   }).join('');
@@ -4247,12 +4193,12 @@ function renderDash(entries, people, patternsContent, evoEntries, insights) {
         <div class="radar-wrap">
           <div class="radar-label">Physical</div>
           ${makePentagonSvg(physVals, physMetrics.map(m => m.label))}
-          <div class="radar-pill">avg ${physVals.filter(Boolean).length ? (physVals.filter(Boolean).reduce((a,b)=>a+b,0)/physVals.filter(Boolean).length).toFixed(1) : '—'}</div>
+          <div class="radar-pill">avg ${physVals.filter(Boolean).length ? Math.round(physVals.filter(Boolean).reduce((a,b)=>a+b,0)/physVals.filter(Boolean).length) : '—'}</div>
         </div>
         <div class="radar-wrap">
           <div class="radar-label">Mental</div>
           ${makePentagonSvg(mentVals, mentMetrics.map(m => m.label))}
-          <div class="radar-pill">avg ${mentVals.filter(Boolean).length ? (mentVals.filter(Boolean).reduce((a,b)=>a+b,0)/mentVals.filter(Boolean).length).toFixed(1) : '—'}</div>
+          <div class="radar-pill">avg ${mentVals.filter(Boolean).length ? Math.round(mentVals.filter(Boolean).reduce((a,b)=>a+b,0)/mentVals.filter(Boolean).length) : '—'}</div>
         </div>
       </div>
     </div>

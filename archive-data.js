@@ -5,7 +5,7 @@
 // Nothing here writes ratings or health numbers: values come straight from the files.
 
 const AD = (() => {
-  const CACHE_KEY = 'ar_v2_records_1';
+  const CACHE_KEY = 'ar_v2_records_2'; // v2: scores 0–100, SpO₂ = nightly minimum
   const EXCL_KEY  = 'ar_v2_excluded';
   const SCOPE_START_YEAR = 2026;   // "All Time" = every entry since Jan 1 of this year (ratings begin Mar 2026)
 
@@ -76,11 +76,6 @@ const AD = (() => {
   }
 
   // ── Parsing ─────────────────────────────────────────────────────────────────
-  function frontmatter(content) {
-    if (!content || !content.startsWith('---')) return '';
-    const end = content.indexOf('\n---', 3);
-    return end === -1 ? '' : content.slice(3, end);
-  }
   function section(content, name) {
     const re = new RegExp(`^## ${name}\\s*$`, 'm');
     const m = re.exec(content); if (!m) return '';
@@ -88,14 +83,10 @@ const AD = (() => {
     const next = rest.search(/^## /m);
     return (next === -1 ? rest : rest.slice(0, next)).trim();
   }
-  function parseScores(yaml) {
-    const i = yaml.indexOf('graymatter:'); if (i === -1) return null;
+  // Scores 0–100 keyed by ALL_KEYS (flat properties, or older nested 1–5 × 20); see readDaily
+  function parseScores(daily) {
     const out = {}; let any = false;
-    for (const line of yaml.slice(i + 11).split('\n')) {
-      if (line && !/^\s/.test(line)) break;   // left the block
-      const m = line.match(/^\s{2}(\w+):\s*(\d|null)/);
-      if (m && ALL_KEYS.includes(m[1])) { out[m[1]] = m[2] === 'null' ? null : parseInt(m[2], 10); if (out[m[1]] !== null) any = true; }
-    }
+    for (const k of ALL_KEYS) { out[k] = daily.scores[k] ?? null; if (out[k] !== null) any = true; }
     return any ? out : null;
   }
   function durMin(s) {
@@ -118,14 +109,13 @@ const AD = (() => {
   function sentences(s) { return (s.match(/[^.!?]+[.!?]+(\s|$)|[^.!?]+$/g) || []).map(x => x.trim()).filter(Boolean); }
 
   function parseEntry(content, date, sha) {
-    const yaml = frontmatter(content);
-    const scores = parseScores(yaml);
-    // Sleep duration: frontmatter first. Older Garmin-format entries: only the "Duration:" line inside the **Sleep** block.
+    const daily = readDaily(content);
+    const scores = parseScores(daily);
+    // Sleep duration: properties first. Older Garmin-format entries: only the "Duration:" line inside the **Sleep** block.
     const sleepBlock = /\*\*Sleep\*\*([\s\S]*?)(?=\n\*\*|\n## |$)/.exec(content)?.[1] || '';
-    const sleepRaw = /^\s{2}sleep_duration:\s*(.+)$/m.exec(yaml)?.[1] || /Duration:\s*(\d+h(?:\s*\d+m)?)/.exec(sleepBlock)?.[1] || '';
-    const spo2Raw  = /^\s{2}spo2_avg:\s*([\d.]+)/m.exec(yaml)?.[1];
-    const spo2Min  = /^\s{2}spo2_min:\s*([\d.]+)/m.exec(yaml)?.[1];
-    const flags = [...(yaml.match(/^flags:\s*\n((?:\s+-[^\n]*\n?)+)/m)?.[1] || '').matchAll(/-\s*"?([^"\n]+)"?/g)].map(m => m[1].trim());
+    const sleepMin = daily.health.sleep_duration ?? durMin(/Duration:\s*(\d+h(?:\s*\d+m)?)/.exec(sleepBlock)?.[1] || '');
+    const spo2Min  = daily.health.SPO2_minimimum;
+    const flags = daily.flags;
     const narrative = section(content, 'Narrative') || section(content, 'Summary');
     const verbatim = parseVerbatim(content);
     const fallbackBody = narrative || content.replace(/^---[\s\S]*?\n---/, '').replace(/^#.*$/gm, '').trim();
@@ -136,9 +126,8 @@ const AD = (() => {
       summary: trimWords(sent.slice(1).join(' ') || sent[0] || '', 28),
       hasNarrative: !!narrative,
       scores,
-      sleepMin: durMin(sleepRaw),
-      spo2: spo2Raw ? parseFloat(spo2Raw) : null,
-      spo2Min: spo2Min ? parseFloat(spo2Min) : null,
+      sleepMin: sleepMin || null,
+      spo2Min: spo2Min || null,
       flags,
       verbatimCount: verbatim.length,
       text: (narrative + '\n' + verbatim.join('\n')).slice(0, 2500),
@@ -184,11 +173,12 @@ const AD = (() => {
         'Content-Type': 'application/json', 'x-api-key': CREDS.anthropicKey,
         'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true',
       },
-      body: JSON.stringify({ model, max_tokens: maxTokens, system, messages: [{ role: 'user', content: user }] }),
+      body: JSON.stringify({ model, max_tokens: maxTokens, system, messages: [{ role: 'user', content: user }], output_config: { effort: 'low' } }),
     });
     if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.error?.message || `API error ${r.status}`); }
     const d = await r.json();
-    return d.content?.[0]?.text || '';
+    // Current models may return a thinking block first; keep only the text
+    return (d.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n');
   }
 
   // Short titles + topic tags, one batched call per 25 entries. Falls back silently to derived titles.
@@ -201,7 +191,7 @@ const AD = (() => {
       const batch = todo.slice(i, i + 25);
       const input = batch.map(r => `### ${r.date}\n${r.text.slice(0, 700)}`).join('\n\n');
       try {
-        const raw = await ask('claude-haiku-4-5-20251001',
+        const raw = await ask(MODELS.light,
           'You label private journal entries. For each entry return a short title (2 to 6 words, sentence case, concrete, no quotes, no trailing period) and 1 to 3 lowercase topic tags (one or two words each, concrete, like work, family, sleep, migraine, yoga). Use only what the text says. Reply with JSON only: {"YYYY-MM-DD":{"title":"...","tags":["..."]}}',
           input, 2500);
         const json = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1));

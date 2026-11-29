@@ -1,6 +1,6 @@
 # miles-archive — Claude Code Reference
 
-*Last updated: 2026-11-23*
+*Last updated: 2026-11-29*
 
 → Project overview and self-hosting: [README.md](README.md)
 → Feature status and planned work: [ROADMAP.md](ROADMAP.md)
@@ -35,16 +35,16 @@ Read the app files you will change before changing them. Do not remove the `#app
 - Entries/Insights read journal files through `getFileInfo` and cache parsed records in localStorage (`ar_v2_records_1`, keyed by file SHA). Titles and tags come from a Haiku call, cached, never written to the journal.
 - Delete in Entries moves the file to `journal/deleted/YYYY/` (`FILES.deletedDaily`) then removes the original. Edit rewrites only the `## Narrative` section with the SHA the page loaded.
 - "Exclude from insights" is device-local (`ar_v2_excluded`).
-- All Time covers 2026 onward and charts monthly averages. Ratings run 0–5 (pain and anxiety 0 exist).
+- All Time covers 2026 onward and charts monthly averages. Ratings are stored 0–100 (asked 1–5 in chat, × 20; pain and anxiety 0 exist). The SpO₂ line is the nightly minimum (`SPO2_minimimum`).
 
 ---
 
 ## Credentials
 
 No hardcoded keys. Stored in `localStorage`:
-`ar_ant` (Anthropic), `ar_gh` (GitHub PAT, repo scope), `ar_repo`, `ar_drafts`, `ar_evo_offered` (date an evolution entry was last offered)
+`ar_ant` (Anthropic), `ar_gh` (GitHub PAT, repo scope), `ar_repo`, `ar_drafts` (one draft per session date, up to 3), `ar_evo_offered` (date an evolution entry was last offered)
 
-Redesign caches (all safe to clear): `ar_v2_records_1` (parsed entries keyed by SHA), `ar_v2_excluded` (device-local exclusions), `ar_v2_weekly`, `ar_v2_enrich_block`, `ar_v2_weekly_block`. Legacy dashboard cache: `ar_dash_cache`. sessionStorage: `ar_fetch` (Entries → chat handoff), `ar_ins_state`.
+Redesign caches (all safe to clear): `ar_v2_records_2` (parsed entries keyed by SHA), `ar_v2_excluded` (device-local exclusions), `ar_v2_weekly`, `ar_v2_enrich_block`, `ar_v2_weekly_block`. Legacy dashboard cache: `ar_dash_cache`. sessionStorage: `ar_backlog` (Entries → "Continue in Chat" on a past day opens a backlog session for it), `ar_ins_state`.
 
 ---
 
@@ -57,23 +57,33 @@ Redesign caches (all safe to clear): `ar_v2_records_1` (parsed entries keyed by 
 'anthropic-dangerous-direct-browser-access': 'true',  // missing = CORS fail
 ```
 
-**Max tokens:** `2500` default in `callClaude()` (optional 4th param). Main `sendMsg` passes `8192`. Post-entry review uses `3500`.
+**Models:** `MODELS.main` = `claude-sonnet-5-5` (chat at effort `low`, entry writing and reviews at `medium`); `MODELS.light` = `claude-haiku-5-5` (em-dash repair, dashboard, Entries titles). `callClaude(messages, { system, model, effort, maxTokens, cache })` reads only `text` blocks and throws `claude_refusal` on a refusal. Main-model calls send `fallbacks: "default"` with the `server-side-fallback-2026-07-01` beta.
 
-**System prompt memoization:** `getSysPrompt()` wraps `buildSysPrompt()` — builds once per session, stored in `S._cachedSysPrompt`. Invalidated when state.md, patterns.md, goals-summary.md, chat-insights.md, lessons.md, or threads.md are saved mid-session. Cleared on session reset.
+**Prompt caching:** system = `STATIC_PROMPT` + `getSysPrompt()` (session context), both 1-hour cache blocks. `getSysPrompt()` is built once per session and never invalidated mid-session — anything that changes mid-session (relevant note sections, brief-mode toggles, deep context) rides on the user message as `ctx` (`buildTurnContext`) and stays in history. `buildCallMessages()` sends the whole session (trimmed in steps of 50 past 200 messages) with a 5-minute breakpoint on the latest assistant turn. Changing the system prompt or editing earlier messages mid-session discards the cache.
+
+**Session context:** `buildSysPrompt()` holds the date line, State of Miles, goals, recent entries, 1–5 trend tables, trend awareness, and the conversation protocol only. Openers live in the opening user message (`buildOpening`). Note sections (patterns, insights, lessons, threads, people) are attached to user turns by relevance (`buildReferenceNotes`, once per section per session, 24k-char session cap).
 
 **Timezone:** All date logic uses `Asia/Manila` via `Intl.DateTimeFormat`. Never use `Date()` offsets.
 
 **Base64:** Use `TextEncoder`/`TextDecoder`, not `escape()`/`unescape()`.
 
-**Session metadata** (`sessionDate`, `sessionDow`, `sessionDay`) computed once at start via `_initSessionMeta()`. Resolves to previous day if Manila hour < 3am. Do not recompute mid-session.
+**Session metadata** (`sessionDate`, `sessionDow`, `sessionDay`, `backlog`, `enteredDate`) computed once at start via `_initSessionMeta(backlogDate)`. Resolves to previous day if Manila hour < 3am. Do not recompute mid-session.
+
+**Backlog sessions:** menu → "Backlog a day" (or Entries → Continue in Chat on a past day) starts a session for a past date. The entry saves to that date; verbatim blocks are marked `VERBATIM_SESSION_START <date> entered <today>`; `Last updated` stamps in notes use the real edit date; evolution, goals summary, and lessons are not offered.
 
 **Canonical file routing:** `FILES` at the top of `miles-archive.js` is the only machine-routing registry. Save destinations come from session mode, never from generated prose. Daily `<<<ENTRY_START>>>` output always routes to `journal/daily/YYYY/YYYY-MM-DD.md`; other entry types require a dedicated session mode before they can be enabled.
 
 **Optimistic concurrency:** session context reads retain each file's GitHub SHA in `S._fileVersions`. Every replacement save must use that original SHA through `saveTrackedFile()` so an edit made elsewhere during the session produces a conflict instead of being overwritten. Append/merge saves may refetch immediately before merging, but must pass that fetched SHA explicitly.
 
-**Journal schema:** new daily entries use `schema_version: 3` and `kind: daily` while retaining the July structure: `## Health`, `## Narrative`, `## Graymatter`, and `## Reflection`. The app—not the model—appends readable `## Verbatim` paragraphs from qualifying exact textarea submissions stored in `S.verbatimInputs`. Detected Bevel payloads and questionnaire residue are excluded; short original thoughts may still qualify. Same-day saves preserve the existing verbatim body and append only inputs after `S._verbatimCommittedCount`. Parsers remain tolerant of legacy entries, v1 structured entries, v2 narrative entries, and earlier v3 summary entries.
+**Journal schema:** daily notes carry flat Obsidian properties only, written by the app (`formatDailyFrontmatter`) in a fixed order: `type`, `date`, `year`, `schema_version`, the ten scores (0–100), `medications`/`alcohol`/`wind_down`, the nine health metrics (`strain`, `sleep_score`, `sleep_duration`/`deep_sleep`/`REM` in minutes, `SPO2_minimimum`, `RHR`, `HRV`, `steps`), `gratitude`/`win`/`memory` as `[[notes/reflections#^block-id|text]]`, `flags`, `people`. Blanks stay blank, recorded zeros stay 0, unknown keys are kept. No nested `health:`/`graymatter:`/`reflection:` blocks and no `kind:` — `readDaily()` still reads them from older notes. Body: `## Health` (all Bevel values, including ones without a property), `## Narrative` (first person), optional `## Notes`, then the app-owned `## Verbatim` from `S.verbatimInputs` (Bevel payloads and questionnaire residue excluded; same-day saves append only inputs after `S._verbatimCommittedCount`).
 
-**Entry markers:** Claude wraps completed entries in `<<<ENTRY_START>>>` / `<<<ENTRY_END>>>`. `extractEntry()` depends on these exact strings.
+**Finalize step:** the conversation model never writes the entry. It ends with `<<<READY_TO_FINALIZE>>>` (or Miles types "write it up"), then `runFinalize()` sends the cached conversation plus `buildFinalizePrompt()` as one extra user turn. The model returns 1–5 scores and raw Bevel values in a small YAML block (`readModelDaily` converts), the body, and one-sentence reflections; `repairDashes()` rewrites em dashes Miles didn't type, via the light model.
+
+**Reflections:** one bullet per date per section in `notes/reflections.md`, `- [[journal/daily/YYYY/DATE|DATE]] · text #tag ^daily-DATE-kind-1`. `mergeReflections()` replaces the date's bullet (keeping its block ID) or inserts it in date order; it never adds a second bullet for a date. Saved right after the entry.
+
+**Markers:** finalize output uses `<<<NAME_START>>>` / `<<<NAME_END>>>` for ENTRY, REFLECTIONS, STATE, GOALS_SUMMARY, PATTERNS, CHAT_INSIGHTS, LESSONS, THREADS, PEOPLE, PEOPLE_NOTES, EVOLUTION (review mode adds REVIEW). `extractBlocks()` depends on these exact strings.
+
+**Note updates are patches, merged in code:** the model sends only what changed — state sections to replace, pattern bullets to append, new insight/lesson entries, changed threads, new/corrected people, new people-note paragraphs, a new evolution entry. `mergeStatePatch`, `mergePatternsPatch`, `prependEntries`, `mergeThreadsPatch`, `mergePeopleProfile`, `appendPeopleNotes`, `prependEvolution` apply them to the file as loaded. Never ask the model to reproduce a whole notes file: it only sees relevant sections, and a full rewrite drops the rest (this emptied people-profile.md on 2026-11-23).
 
 **No native `confirm()`** — uses `inlineConfirm()` with stored callback.
 
@@ -83,21 +93,14 @@ Redesign caches (all safe to clear): `ar_v2_records_1` (parsed entries keyed by 
 
 ## System Prompt Architecture
 
-`getSysPrompt()` memoizes `buildSysPrompt()` in `S._cachedSysPrompt`. Sections joined with `\n\n`, filtered for truthiness:
-
-```
-context → stateDoc → goalsContext → patternsContext → chatInsightsContext → lessonsContext → threadsContext → peopleNotesContext → peopleContext → recentContext → graymatterTrend → reflectionTrend → trendAwareness → sessionOpeners → reviewOverdue → briefMode → protocol → output → stateUpdate → goalsSummaryUpdate → chatInsightsUpdate → lessonsUpdate → threadsUpdate → peopleNotesUpdate → peopleUpdate → evolutionUpdate → reflectionsUpdate
-```
+`STATIC_PROMPT` (persona, voice, reflection and graymatter rules, deep fetch) → `getSysPrompt()` (session context, frozen) → messages with attached reference notes. `WRITE_STYLE` (first person, her words, no em dashes) governs everything saved and is included in the finalize prompt and the review prompt.
 
 Non-obvious notes:
 - `stateDoc` fetched from `notes/state-of-miles.md` at session start — update that file, not the code, to change health context
-- `goalsContext` suppressed on hard days / health flares
-- `fetchDeep` fires once per session (`deepFetched` guard); result stored in `S._deepContext`, appended to next outgoing message then cleared
-- `briefMode` section only present when `S.brief === true`
-- `evolutionUpdate` only injected when 90+ days since last entry (or none exists) and 7+ days since last offered
-- `lessonsUpdate` suppressed when `S.brief === true` OR `S.reviewMode === true` — lessons do not emit in review sessions
-- `threadsUpdate` outputs `<<<THREADS_START>>>` / `<<<THREADS_END>>>` markers; threads.md is auto-saved silently after insights bar confirms — no separate save bar
-- The latest 24 messages remain verbatim in model context. Once 6+ turns fall out of that window they are batched into a bounded (~4,500 char) temporary session ledger that is persisted only with the local draft and cleared on a new session.
+- `fetchDeep` fires once per session (`deepFetched` guard); entries 4–10 days back are attached to the next user message
+- `briefMode` is in the session context only if the session starts in brief mode; toggles mid-session go through `S._pendingNote`
+- Finalize offers evolution only when 90+ days since the last entry (and 7+ days since last offered), not in brief or backlog sessions
+- Lessons are not offered in brief, backlog, or review sessions; goals summary not in brief or backlog sessions
 
 **File distinctions:**
 - `patterns.md` = what the *data* shows — behavioral/health correlations confirmed across journal entries and Garmin data. Answers: *what does the record show?* Sections: HEALTH, BEHAVIORAL, EMOTIONAL only. No GOALS section — goal status tracking belongs in `goals-summary.md`.
@@ -123,12 +126,12 @@ Non-obvious notes:
 
 ## Save Bar Chain
 
-**Daily:** `entry → patterns → goals-summary → insights → lessons → people → people-notes → evolution → reflections`
-**Review:** `review → goals-summary → people-notes → people-profile`
+**Daily:** `entry → patterns → goals-summary → insights → lessons → people-notes → evolution`
+**Review:** `review → goals-summary → people-notes`
 
-Each bar queued via `S._queued*`. After entry/review saves, `triggerPostEntryReview()` fires in background — if it produces a patterns update not already in the queue, pat-bar appends after cascade completes.
+Each bar queued via `S._queued*`. Patterns come from the finalize call (no separate post-entry review call).
 
-**threads.md auto-save:** No save bar. When `S._pendingThreads` is set and the insights bar confirms (or is dismissed), `saveThreads()` fires silently. Cache is invalidated after save.
+**Silent saves:** after the entry saves, `afterEntrySaved()` writes reflections (refetch + merge; on failure the reflections bar appears for retry), the people profile (counts from the entry's `people` list plus any PEOPLE patch), and threads (unless they wait on an insights save). The review save writes the people profile the same way. Dismissing the entry drops its reflections and people counts.
 
 ---
 

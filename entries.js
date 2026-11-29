@@ -329,7 +329,8 @@
 
   function openInChat() {
     const d = st.detail;
-    try { if (d.date !== TODAY) sessionStorage.setItem('ar_fetch', filePath('daily', { date: d.date })); } catch(e) {}
+    // A past day opens as a backlog session for that date (its entry loads as a continuation)
+    try { if (d.date !== TODAY) sessionStorage.setItem('ar_backlog', d.date); } catch(e) {}
     location.href = 'index.html';
   }
 

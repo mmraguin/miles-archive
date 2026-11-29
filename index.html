@@ -43,6 +43,10 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H11v15H5.5A1.5 1.5 0 0 0 4 20.5z"/><path d="M20 5.5A1.5 1.5 0 0 0 18.5 4H13v15h5.5a1.5 1.5 0 0 1 1.5 1.5z"/></svg>
       Entries
     </button>
+    <button class="menu-item" role="menuitem" onclick="menuGo('backlog')">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4M12 13v4M10 15h4"/></svg>
+      Backlog a day
+    </button>
     <button class="menu-item" role="menuitem" onclick="menuGo('insights')">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 20V11M12 20V5M19 20v-6"/></svg>
       Insights
@@ -119,19 +123,6 @@
       <button id="state-go" onclick="saveState()">Save to GitHub →</button>
       <button id="state-no" onclick="dismissState()">discard</button>
       <span id="state-st"></span>
-    </div>
-  </div>
-
-  <div id="people-bar" class="bar">
-    <div id="people-top">
-      <span id="people-lbl">People profile update</span>
-      <span id="people-path" data-file-key="peopleProfile"></span>
-    </div>
-    <div id="people-row">
-      <button id="people-go" onclick="savePeople()">Save to GitHub →</button>
-      <button id="people-no" onclick="dismissPeople()">Later</button>
-      <button class="bar-discard" onclick="discardPeople()">discard</button>
-      <span id="people-st"></span>
     </div>
   </div>
 
@@ -289,6 +280,23 @@
   </div>
 </div>
 
+<!-- Backlog overlay: log a past day today -->
+<div class="ov" id="backlog-ov" onclick="ocBacklog(event)">
+  <div class="sheet">
+    <div class="sh-handle"></div>
+    <div class="sh-title">Backlog a day</div>
+    <div class="sh-field">
+      <div class="sh-lbl">Day to log</div>
+      <input type="date" class="bare" id="backlog-date" onkeydown="if(event.key==='Enter')startBacklog()">
+    </div>
+    <div class="sh-actions">
+      <button class="sh-cta" onclick="startBacklog()">Start</button>
+      <button class="sh-cancel" onclick="closeBacklog()">close</button>
+    </div>
+    <div class="sh-st" id="backlog-st"></div>
+  </div>
+</div>
+
 <!-- Config overlay -->
 <div class="ov" id="cfg-ov" onclick="ocCfg(event)">
   <div class="sheet">
@@ -327,6 +335,6 @@
   </div>
 </div>
 
-<script src="miles-archive.js?v=13"></script>
+<script src="miles-archive.js?v=14"></script>
 </body>
 </html>

@@ -98,7 +98,7 @@
     try { if (+localStorage.getItem('ar_v2_weekly_block') > Date.now()) { st.summary = { error: 'paused after a failed try. It will try again in a while.' }; updateExtras(); return; } } catch(e) {}
     try {
       const input = week.map(r => `### ${r.date}\n${r.text.slice(0, 1200)}`).join('\n\n');
-      const text = (await AD.ask('claude-sonnet-4-6',
+      const text = (await AD.ask(MODELS.main,
         'You write a short weekly summary of someone\'s private journal, speaking directly to that person. Address them as "you", never in the third person, and never refer to them by name. Sound like a calm friend recalling the week, not a report. Use only what the entries say. Write 3 to 4 short sentences. Each sentence makes one point and has at most 18 words. Use plain everyday words in the past tense. Use only periods and commas. No dashes, semicolons, colons, parentheses or quotation marks. Name specific events or people when the entries do. No advice, no reassurance, no encouragement, no therapy language, no diagnoses, no conclusions the entries do not state, no ratings or numbers unless the entries state them. Do not start with "This week".',
         input, 400)).trim();
       if (token !== st.token) return;
@@ -122,7 +122,7 @@
   // kind: 'ratings' | 'health'. All Time starts at the first month that has data for that chart.
   const mean = arr => arr.length ? arr.reduce((x, y) => x + y, 0) / arr.length : null;
   function slots(kind) {
-    const has = r => kind === 'health' ? (r.sleepMin || r.spo2) : r.scores;
+    const has = r => kind === 'health' ? (r.sleepMin || r.spo2Min) : r.scores;
     const out = [];
     if (st.period !== 'all') {
       const [from, to] = range();
@@ -147,11 +147,11 @@
   function radarSVG(group) {
     const keys = RADAR[group], cx = 100, cy = 92, R = 56;
     const ang = i => -Math.PI / 2 + i * 2 * Math.PI / 5;
-    const pt = (i, v) => [cx + Math.cos(ang(i)) * R * v / 5, cy + Math.sin(ang(i)) * R * v / 5];
+    const pt = (i, v) => [cx + Math.cos(ang(i)) * R * v / 100, cy + Math.sin(ang(i)) * R * v / 100]; // ratings are 0–100
     const stats = keys.map(stat);
     let g = '';
-    for (let l = 1; l <= 5; l++) g += `<polygon class="rg" points="${keys.map((_, i) => pt(i, l).join(',')).join(' ')}"/>`;
-    keys.forEach((_, i) => { const [x, y] = pt(i, 5); g += `<line class="ra" x1="${cx}" y1="${cy}" x2="${x}" y2="${y}"/>`; });
+    for (let l = 20; l <= 100; l += 20) g += `<polygon class="rg" points="${keys.map((_, i) => pt(i, l).join(',')).join(' ')}"/>`;
+    keys.forEach((_, i) => { const [x, y] = pt(i, 100); g += `<line class="ra" x1="${cx}" y1="${cy}" x2="${x}" y2="${y}"/>`; });
     const full = stats.every(Boolean);
     if (full) g += `<polygon class="rp" points="${keys.map((k, i) => pt(i, stats[i].avg).join(',')).join(' ')}"/>`;
     else if (stats.some(Boolean)) {
@@ -271,7 +271,7 @@
       <button data-g="mental" aria-selected="${group === 'mental'}">Mental (All)</button></div>`;
     const pills = `<div class="pills tight" id="metric-pills">${AD.METRICS[group].map(m => `<button class="pill sm" data-m="${m.k}" aria-pressed="${picks.has(m.k)}">${m.label}</button>`).join('')}</div>`;
     const chart = any
-      ? chartSVG({ id: 'trend-chart', monthly: mo, label: `${group} ratings over time${mo ? ', monthly averages' : ''}`, dates: ds, axes: { l: { min: 0, max: 5, ticks: [0, 1, 2, 3, 4, 5], fmt: v => v } }, series: list })
+      ? chartSVG({ id: 'trend-chart', monthly: mo, label: `${group} ratings over time${mo ? ', monthly averages' : ''}`, dates: ds, axes: { l: { min: 0, max: 100, ticks: [0, 20, 40, 60, 80, 100], fmt: v => v } }, series: list })
       : `<div class="state tight"><div class="state-title">No ${group} ratings in this period</div><div class="state-sub">Ratings you give in chat will appear here.</div></div>`;
     const legend = any ? `<div class="legend">${list.map((s, i) => `<span class="lg"><i style="background:${s.color};opacity:${Math.max(s.op, .5)}"></i>${s.label}</span>`).join('')}</div>` : '';
     const nSlots = any ? list.reduce((m, s) => Math.max(m, s.vals.filter(v => v !== null).length), 0) : 0;
@@ -284,17 +284,17 @@
     const sl = slots('health'), ds = sl.map(x => x.date), mo = monthly();
     const pick = (x, f) => x.recs.filter(r => f(r));
     const sleepRecs = sl.map(x => pick(x, r => r.sleepMin));
-    const spo2Recs  = sl.map(x => pick(x, r => r.spo2));
+    const spo2Recs  = sl.map(x => pick(x, r => r.spo2Min));
     const sleep = sleepRecs.map(p => p.length ? (mo ? mean(p.map(r => r.sleepMin / 60)) : p[0].sleepMin / 60) : null);
-    const spo2  = spo2Recs.map(p => p.length ? (mo ? mean(p.map(r => r.spo2)) : p[0].spo2) : null);
+    const spo2  = spo2Recs.map(p => p.length ? (mo ? mean(p.map(r => r.spo2Min)) : p[0].spo2Min) : null); // nightly minimum SpO₂
     const n = (p) => `${p.length} ${p.length === 1 ? 'night' : 'nights'}`;
     const sleepMeta = i => { const p = sleepRecs[i], rec = p[p.length - 1];
       return mo ? { text: `<b>Sleep</b> · average ${adHM(sleep[i] * 60)} across ${n(p)}`, when: monthName(ds[i]), rec, monthly: true }
                 : { text: `<b>Sleep</b> · ${adHM(sleep[i] * 60)}`, date: ds[i], rec }; };
     const spo2Meta = i => { const p = spo2Recs[i], rec = p[p.length - 1];
       const low = p.map(r => r.spo2Min).filter(v => v).sort((a, b) => a - b)[0];
-      return mo ? { text: `<b>SpO₂</b> · average ${f1(spo2[i])}% across ${n(p)}${low ? ` · lowest ${f1(low)}%` : ''}`, when: monthName(ds[i]), rec, monthly: true }
-                : { text: `<b>SpO₂</b> · average ${f1(spo2[i])}%${rec.spo2Min ? ` · lowest ${f1(rec.spo2Min)}%` : ''}`, date: ds[i], rec }; };
+      return mo ? { text: `<b>SpO₂ low</b> · average ${f1(spo2[i])}% across ${n(p)}${low ? ` · lowest ${f1(low)}%` : ''}`, when: monthName(ds[i]), rec, monthly: true }
+                : { text: `<b>SpO₂ low</b> · ${f1(spo2[i])}%`, date: ds[i], rec }; };
     return { ds, mo, sleep, spo2, sleepMeta, spo2Meta, hasSleep: sleep.some(v => v !== null), hasSpo2: spo2.some(v => v !== null) };
   }
 

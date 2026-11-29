@@ -25,11 +25,11 @@ Multi-page web app on GitHub Pages (Chat, Entries, Insights), laid out for phone
 | Hosting | GitHub Pages — public repo, app code only |
 | Data | Private repo (configured via `ar_repo` in localStorage) |
 | Frontend | Vanilla HTML/CSS/JS — no frameworks, no build step |
-| AI | Anthropic API, `claude-sonnet-4-6` |
+| AI | Anthropic API, `claude-sonnet-5-5` and `claude-haiku-5-5` |
 | Storage | GitHub API (entries + notes), localStorage (credentials + drafts) |
 | Fonts | Inter (interface and chat) + Newsreader (serif titles); the legacy dashboard still uses Instrument Serif and Space Mono |
 | Look | Graphite on near-black `#0D1112`; teal `#5DB5A6` only on the send button and chart emphasis |
-| Models | `claude-sonnet-4-6` for chat and the weekly summary; `claude-haiku-4-5` for entry titles and tags |
+| Models | `claude-sonnet-5-5` for chat, entry writing, reviews, and the weekly summary; `claude-haiku-5-5` for entry titles, tags, and em-dash repair |
 
 ---
 
@@ -58,7 +58,7 @@ Open the site in Safari, tap Share, then Add to Home Screen. It opens full scree
 - New journal entries use schema version 3 while retaining the established Health, Narrative, Graymatter, and Reflection sections. The app appends a readable Verbatim section containing exact journal-like submissions, excluding detected Bevel payloads and questionnaire residue. Long messages are retained, as are short original thoughts whose wording carries tone. The model cannot write or replace that source section. Legacy Markdown remains readable and does not need to be rewritten.
 - Entries can be edited (Narrative section only, saved with the SHA the page loaded) and deleted. Delete moves the file to `journal/deleted/YYYY/` and removes the original, so nothing is erased from the repo. The Verbatim section is never edited.
 - Entries and Insights read journal files and cache parsed values by file SHA in localStorage. Titles and tags come from a Haiku call and the weekly summary from a Sonnet call. Both are cached on the device, retried at most once an hour after a failure, and never written into the journal. "Exclude from insights" is stored on the device only.
-- Long conversations keep the latest 24 messages plus a bounded temporary session ledger in the local draft. The ledger preserves facts, wording, corrections, decisions, and open threads for continuity; it is discarded with the session and is never saved as journal source.
+- The whole session is sent each turn and read back from the prompt cache, so nothing is summarized away. The system prompt is frozen per session; relevant note sections are attached to the user message that needs them. The entry and note updates are written in one finalize call at the end of the session.
 
 ---
 
