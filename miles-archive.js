@@ -29,6 +29,8 @@ const FILES = Object.freeze({
   lessons:       { path: 'notes/lessons.md',                                             lifecycle: 'knowledge',  required: false },
   threads:       { path: 'notes/threads.md',                                             lifecycle: 'projection', required: false },
   peopleProfile: { path: 'notes/people-profile.md',                                      lifecycle: 'projection', required: false },
+  peopleDir:     { path: 'knowledge/people',                                            lifecycle: 'knowledge',  required: false },
+  petsDir:       { path: 'knowledge/pets',                                              lifecycle: 'knowledge',  required: false },
   peopleNotes:   { path: 'notes/people-notes.md',                                        lifecycle: 'knowledge',  required: false },
   evolution:     { path: 'notes/evolution.md',                                           lifecycle: 'knowledge',  required: false },
   reflections:   { path: 'notes/reflections.md',                                         lifecycle: 'log',        required: false },
@@ -77,8 +79,12 @@ const S = {
   threads:            null,  // fetched from notes/threads.md
   _pendingThreads:    null,  // thread update waits for its related insights save
   peopleProfile:      null,  // fetched from notes/people-profile.md
+  peopleIndex:        null,  // Map: lowercase name → note path (no .md), built from the profile and knowledge/people + knowledge/pets
   peopleNotes:        null,  // fetched from notes/people-notes.md
   pendingPeopleNotes: null,  // people notes update pending save
+  pendingStandings:   null,  // {name: text}: "Where things stand" replacements, saved with the people-notes bar
+  _pendingHistory:    null,  // [{name, text}]: History lines appended silently after the entry saves
+  _standings:         '',    // current "Where things stand" for people in this conversation (finalize prompt only)
   evolution:          null,  // fetched from notes/evolution.md
   pendingEvolution:   null,  // evolution update pending save
   evoTrigger:         false, // whether evolution entry should be prompted this session
@@ -502,7 +508,7 @@ function buildFinalizePrompt() {
 
   const parts = [];
   parts.push(`[FINALIZE. Instructions from the app, not from Miles.]
-Write the saved output for ${date}${backlog ? ` (a backlog entry, written on ${S.enteredDate})` : ''} from this whole conversation. Reply with one short plain line, then the blocks below in this order and nothing else. ENTRY and REFLECTIONS are required. Every other block is optional: default to leaving it out, and emit it only when its rule is clearly met. Dates inside notes use [[YYYY-MM-DD]]; evidence from this session is dated ${date}.`);
+Write the saved output for ${date}${backlog ? ` (a backlog entry, written on ${S.enteredDate})` : ''} from this whole conversation. Reply with one short plain line, then the blocks below in this order and nothing else. ENTRY and REFLECTIONS are required, and PEOPLE HISTORY whenever the entry lists people. Every other block is optional: default to leaving it out, and emit it only when its rule is clearly met. Dates inside notes use [[YYYY-MM-DD]]; evidence from this session is dated ${date}.`);
 
   parts.push(WRITE_STYLE);
 
@@ -548,7 +554,7 @@ people:
 - medications, alcohol, wind_down: true or false. Blank if unknown.
 - Health fields: from her Bevel data for ${date}, one value each, as given. strain and sleep_score are numbers. sleep_duration, deep_sleep, and rem are durations like 7h 20m. spo2_min is the minimum SpO2, not the average. steps is total daily steps, not workout steps. Blank if not given; keep a recorded 0.
 - flags: a YAML list of flags she mentioned (panic attack, near-syncope, skin changes/purpura, GI symptoms), a few words each. Blank if none.
-- people: a YAML list of names of people who came up and matter, spelled as in KNOWN PEOPLE when they match. Blank if none.
+- people: a YAML list of the people and pets who came up and matter, spelled as in KNOWN PEOPLE (under PEOPLE HISTORY) when they match. Blank if none.
 - Don't write Graymatter, Reflection, or Verbatim sections. The app adds properties and the verbatim record.${S.existingEntry ? `
 - SAME-DAY CONTINUATION: write one merged entry for the whole day. Keep earlier details, scores, and health values unless she corrected them; apply her corrections.` : ''}`);
 
@@ -563,6 +569,16 @@ memory: [one sentence]
 - You may wrap people's names in [[ ]], like [[Mom]].
 - If a line for ${date} already exists below, write one merged sentence that keeps its details and adds anything new without repeating the same event.
 Existing lines for ${date}: ${existingLines.length ? `\n${existingLines.join('\n')}` : 'none'}`);
+
+  parts.push(`PEOPLE HISTORY
+Each recurring person and pet has their own note, with a dated History log. Write one line for each name in the entry's people list.
+<<<PEOPLE_HISTORY_START>>>
+[Name]: [one sentence]
+<<<PEOPLE_HISTORY_END>>>
+- About 15 words: what happened with them that day, not what it meant.
+- On a same-day continuation, one line that covers the whole day.
+- A name not in KNOWN PEOPLE gets no note, and its line is dropped, unless you also add them in PEOPLE PROFILE.
+KNOWN PEOPLE: ${peopleNames(S.peopleProfile).join(', ') || 'none yet'}`);
 
   parts.push(`STATE OF MILES (optional)
 Only for a clinically meaningful change with data behind it: a medication change, a new lab value, a new or resolved diagnosis, a clinical thread opening or closing. Not for ordinary daily symptoms or anything already in the doc.
@@ -646,16 +662,20 @@ The app updates mention counts and dates from the entry's people list. Add a blo
   type: regular/medical/professional/pet
   notes: "[aliases, key facts; optional]"
 <<<PEOPLE_END>>>
-KNOWN PEOPLE: ${peopleNames(S.peopleProfile).join(', ') || 'none yet'}`);
+Adding someone here also starts their note.`);
 
   if (!lite) parts.push(`PEOPLE NOTES (optional, high bar)
-notes/people-notes.md tracks a few recurring, significant people. Only when something changed the relationship in a lasting way. A nice moment or a mention is not enough. Durable facts, not scenes.
+notes/people-notes.md tracks a few recurring, significant people. Only when something changed the relationship in a lasting way. A nice moment or a mention is not enough. Durable facts, not scenes. Their own note also has a short "Where things stand" section, which stand: replaces.
 <<<PEOPLE_NOTES_START>>>
 ## [Name]
 [[${date}]]: [what changed, a few plain sentences]
+stand: [optional: 2 to 4 sentences on where things stand now]
 <<<PEOPLE_NOTES_END>>>
 The app adds the paragraph to the end of that person's section, or starts a section for someone new. Don't restate what's there.
-Existing sections: ${headingsOf(S.peopleNotes).join(', ') || 'none'}`);
+Add stand: only when this paragraph changes where things stand. Rewrite from the current version below: keep what still holds, drop what's stale.
+Existing sections: ${headingsOf(S.peopleNotes).join(', ') || 'none'}${S._standings ? `
+Current "Where things stand":
+${S._standings}` : ''}`);
 
   if (S.evoTrigger && !lite && !backlog) {
     const last = parseEvolutionDate(S.evolution);
@@ -1790,7 +1810,160 @@ function toList(v) {
   return v ? [String(v).trim()] : [];
 }
 
-const stripWikilink = s => String(s).replace(/^\[\[|\]\]$/g, '').split('|').pop().trim();
+// The name inside a wikilink: the alias if there is one, else the note's file name.
+const stripWikilink = s => {
+  const inner = String(s).trim().replace(/^\[\[|\]\]$/g, '');
+  if (inner.includes('|')) return inner.split('|').pop().trim();
+  return inner.split('#')[0].split('/').pop().trim();
+};
+
+// ── People and pets: names → their notes ──────────────────────────────────────
+// Person notes live in knowledge/people, pets in knowledge/pets. A profile entry
+// may carry `note: knowledge/people/Momma Bear` when the file name is not the
+// name used in conversation; otherwise a name matches a file exactly or by its
+// first words ("Chichi" → "Chichi De Luna") when only one file fits.
+function buildPeopleIndex(profileText, files) {
+  const idx = new Map();
+  const bases = new Map(); // lowercase base name → path
+  for (const { dir, name } of files || []) {
+    const base = String(name).replace(/\.md$/i, '');
+    if (!/\.md$/i.test(name) || base.startsWith('_')) continue;
+    bases.set(base.toLowerCase(), `${dir}/${base}`);
+  }
+  for (const [k, path] of bases) idx.set(k, path);
+  for (const block of String(profileText || '').split(/\n(?=  - name: )/).slice(1)) {
+    const f = Object.fromEntries(parseFieldBlock(block));
+    const name = String(f.name || '').trim();
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (f.note) { idx.set(key, String(f.note).replace(/\.md$/i, '')); continue; }
+    if (idx.has(key)) continue;
+    const hits = [...bases].filter(([k]) => k.startsWith(`${key} `));
+    if (hits.length === 1) idx.set(key, hits[0][1]);
+  }
+  return idx;
+}
+
+function personLink(name, idx = S.peopleIndex) {
+  const clean = String(name || '').trim();
+  const path = idx && idx.get(clean.toLowerCase());
+  if (!path) return `[[${clean}]]`;
+  return path.split('/').pop() === clean ? `[[${path}]]` : `[[${path}|${clean}]]`;
+}
+
+// Links the first plain mention of each known person or pet in `text`, skipping
+// headings, code, existing links, and anyone `existingDoc` already links.
+function linkPeopleMentions(text, existingDoc = '', idx = S.peopleIndex) {
+  if (!text || !idx || !idx.size) return text;
+  const names = [...new Set([...idx.keys()])].sort((a, b) => b.length - a.length);
+  const display = new Map();
+  for (const block of String(S.peopleProfile || '').split(/\n(?=  - name: )/).slice(1)) {
+    const n = block.match(/^  - name:\s*(.+)$/m)?.[1]?.trim();
+    if (n) display.set(n.toLowerCase(), n);
+  }
+  const linkable = names.filter(n => display.has(n)); // only names Miles actually uses
+  if (!linkable.length) return text;
+  const seen = new Set();
+  for (const n of linkable) {
+    const target = idx.get(n);
+    if (target && String(existingDoc).includes(`[[${target}`)) seen.add(n);
+  }
+  const re = new RegExp(`(?<![\\w\\[|/#-])(${linkable.map(n => escRe(display.get(n))).join('|')})(?![\\w\\]|/-]|\\.\\w)`, 'g');
+  let fence = false;
+  return String(text).split('\n').map(line => {
+    if (/^\s*```/.test(line)) { fence = !fence; return line; }
+    if (fence || /^\s*#{1,6}\s/.test(line) || /^(meta|group):/i.test(line)) return line;
+    const held = [];
+    const masked = line.replace(/\[\[[^\]]*\]\]|\[[^\]]*\]\([^)]*\)|`[^`]*`|\^[\w-]+/g, m => { held.push(m); return `\u0000${held.length - 1}\u0000`; });
+    const out = masked.replace(re, m => {
+      const key = m.toLowerCase();
+      if (seen.has(key) || !idx.get(key)) return m;
+      seen.add(key);
+      return personLink(m, idx);
+    });
+    return out.replace(/\u0000(\d+)\u0000/g, (_, i) => held[Number(i)]);
+  }).join('\n');
+}
+
+// ── Person and pet notes: History log and "Where things stand" ────────────────
+// History is a log: one line per date, newest first, inside the markers. A
+// same-day continuation replaces that date's line. "Where things stand" is a
+// projection, replaced whole, only alongside a people-notes paragraph.
+const HISTORY_START = '<!-- reviewed-person-history:start -->';
+const HISTORY_END   = '<!-- reviewed-person-history:end -->';
+
+function historyLine(date, text) {
+  return `- [[journal/daily/${date.slice(0, 4)}/${date}|${date}]] · ${String(text).trim()}`;
+}
+
+function mergePersonHistory(doc, date, text) {
+  let out = String(doc || '');
+  if (!out.includes(HISTORY_START) || !out.includes(HISTORY_END)) {
+    out = `${out.trimEnd()}\n\n## History\n\n${HISTORY_START}\n${HISTORY_END}\n`;
+  }
+  const a = out.indexOf(HISTORY_START) + HISTORY_START.length;
+  const b = out.indexOf(HISTORY_END, a);
+  const dateOf = l => /\|(\d{4}-\d{2}-\d{2})\]\]/.exec(l)?.[1] || '';
+  const own = `[[journal/daily/${date.slice(0, 4)}/${date}|`;
+  const lines = out.slice(a, b).split('\n').filter(l => l.trim() && !l.includes(own));
+  const at = lines.findIndex(l => dateOf(l) && dateOf(l) < date);
+  lines.splice(at === -1 ? lines.length : at, 0, historyLine(date, text));
+  return stampUpdated(`${out.slice(0, a)}\n${lines.join('\n')}\n${out.slice(b)}`);
+}
+
+function replaceStanding(doc, text) {
+  const out = String(doc || '');
+  const body = `## Where things stand\n${String(text).trim()}\n\n`;
+  const m = /^## Where things stand[ \t]*\n[\s\S]*?(?=^## |(?![\s\S]))/m.exec(out);
+  if (m) return stampUpdated(out.slice(0, m.index) + body + out.slice(m.index + m[0].length).replace(/^\n+/, ''));
+  const next = /^## (Open|See also|History)\b/m.exec(out);
+  const at = next ? next.index : out.length;
+  return stampUpdated(`${out.slice(0, at).trimEnd()}\n\n${body}${out.slice(at)}`);
+}
+
+function personNoteStub(profile, date, text) {
+  const pet = String(profile?.type || '').toLowerCase() === 'pet';
+  const rel = String(profile?.relationship || '').trim();
+  const fm = [`type: ${pet ? 'pet' : 'person'}`, `relationship_type: ${rel ? yamlValue(rel) : (pet ? 'pet' : '')}`.trimEnd(), `last_updated: ${editDate()}`];
+  return `---\n${fm.join('\n')}\n---\n\n## History\n\n${HISTORY_START}\n${historyLine(date, text)}\n${HISTORY_END}\n`;
+}
+
+// "Name: sentence" lines from the PEOPLE_HISTORY block.
+function parsePeopleHistory(block) {
+  const out = [];
+  for (const line of String(block || '').split('\n')) {
+    const m = /^\s*-?\s*([^:\[\]]{1,60}):\s*(.+)$/.exec(line);
+    if (m && !/^\[.*\]$/.test(m[2].trim())) out.push({ name: m[1].trim(), text: m[2].trim() });
+  }
+  return out;
+}
+
+// Pulls "stand:" lines out of a PEOPLE_NOTES patch: { patch, stands: {name: text} }.
+function splitStandings(patch) {
+  const stands = {};
+  const kept = String(patch || '').split(/^(?=## )/m).map(chunk => {
+    const name = /^## (.+)$/m.exec(chunk)?.[1]?.trim();
+    return chunk.split('\n').filter(l => {
+      const m = /^\s*stand:\s*(.+)$/i.exec(l);
+      if (m && name && !/^\[.*\]$/.test(m[1].trim())) { stands[name] = m[1].trim(); return false; }
+      return !m;
+    }).join('\n');
+  }).join('');
+  return { patch: kept, stands };
+}
+
+function profileEntry(name, profileText = S.peopleProfile) {
+  for (const block of String(profileText || '').split(/\n(?=  - name: )/).slice(1)) {
+    const f = Object.fromEntries(parseFieldBlock(block));
+    if (String(f.name || '').trim().toLowerCase() === String(name).trim().toLowerCase()) return f;
+  }
+  return null;
+}
+
+// Reflection lines: the model may wrap a name as [[Mom]]; point it at the note.
+function linkReflectionNames(text, idx = S.peopleIndex) {
+  return String(text || '').replace(/\[\[([^\]|#/]+)\]\]/g, (m, n) => (idx && idx.get(n.trim().toLowerCase()) ? personLink(n.trim(), idx) : m));
+}
 
 // Display text of a reflection: the alias of a property link, or a reflections.md
 // line without its date, tags, block ID, and wikilink brackets.
@@ -1840,6 +2013,7 @@ function readDaily(content) {
     fm, date: String(d.date || ''), schemaVersion: d.schema_version ? Number(d.schema_version) || null : null,
     scores, bools, health, links, reflections, healthExtras,
     flags: toList(d.flags), people: toList(d.people).map(stripWikilink),
+    peopleRaw: Object.fromEntries(toList(d.people).filter(l => l.includes('/')).map(l => [stripWikilink(l), l.replace(/^\[\[|\]\]$/g, '')])),
   };
 }
 
@@ -1874,7 +2048,7 @@ function formatDailyFrontmatter(daily, { date, links = {}, keep = [] }) {
   for (const [prop] of HEALTH_FIELDS) lines.push(yamlKV(prop, num(daily.health[prop])));
   for (const kind of Object.keys(REFLECTION_KINDS)) lines.push(yamlKV(kind, links[kind] ? JSON.stringify(links[kind]) : ''));
   lines.push(list('flags', daily.flags));
-  lines.push(list('people', daily.people.map(n => `[[${n}]]`)));
+  lines.push(list('people', daily.people.map(n => daily.peopleRaw?.[n] ? `[[${daily.peopleRaw[n]}]]` : personLink(n))));
   lines.push(...keep);
   return `---\n${lines.join('\n')}\n---\n`;
 }
@@ -1974,6 +2148,7 @@ function finalizeDailyEntry(modelEntry, items = S.pendingReflections) {
     for (const [prop] of HEALTH_FIELDS) if (daily.health[prop] === null) daily.health[prop] = prior.health[prop];
     if (!daily.flags.length) daily.flags = prior.flags;
     daily.people = [...new Set([...prior.people, ...daily.people])];
+    daily.peopleRaw = prior.peopleRaw;
   }
   daily.schemaVersion = 3;
   const links = {};
@@ -2456,6 +2631,75 @@ async function savePeopleSilently() {
   }
 }
 
+// One dated History line per person or pet the entry tagged. Only people with a
+// note or a profile entry get one; a one-off name never creates a note.
+const safeNoteName = n => String(n).replace(/[\\/:*?"<>|#^[\]]/g, '').trim();
+
+async function savePeopleHistory() {
+  const items = S._pendingHistory;
+  S._pendingHistory = null;
+  if (!items || !items.length) return;
+  const date = S.sessionDate, done = [], failed = [];
+  for (const { name, text } of items) {
+    const prof = profileEntry(name);
+    let target = S.peopleIndex?.get(name.toLowerCase());
+    if (!target && !prof) continue;
+    if (!target) target = `${filePath(String(prof.type || '').toLowerCase() === 'pet' ? 'petsDir' : 'peopleDir')}/${safeNoteName(prof.name || name)}`;
+    try {
+      const info = await getFileInfo(`${target}.md`); // refetch: merge against the latest file
+      const next = info.exists ? mergePersonHistory(info.content, date, text) : personNoteStub(prof, date, text);
+      await githubPut(`${target}.md`, next, `people: history ${target.split('/').pop()} ${date}`, info.exists ? info.sha : null);
+      if (!S.peopleIndex) S.peopleIndex = new Map();
+      S.peopleIndex.set(name.toLowerCase(), target);
+      done.push(name);
+    } catch(err) {
+      failed.push(name);
+      console.warn(`[people history] ${name}:`, err?.message);
+    }
+  }
+  if (done.length) addSys(`history updated → ${done.join(', ')}`);
+  if (failed.length) addSys(`history save failed for ${failed.join(', ')}: add it from the journal later`);
+}
+
+// "Where things stand" replacements ride on the people-notes save.
+async function saveStandingsSafely() {
+  const stands = S.pendingStandings;
+  S.pendingStandings = null;
+  for (const [name, text] of Object.entries(stands || {})) {
+    const target = S.peopleIndex?.get(name.toLowerCase());
+    if (!target) continue;
+    try {
+      const info = await getFileInfo(`${target}.md`);
+      if (!info.exists) continue;
+      await githubPut(`${target}.md`, replaceStanding(info.content, text), `people: standing ${target.split('/').pop()}`, info.sha);
+      addSys(`where things stand updated → ${target}.md`);
+    } catch(err) {
+      addSys(`standing save failed for ${name}: ${friendlyError(err)}`);
+    }
+  }
+}
+
+// Current "Where things stand" for significant people named in this session.
+// GitHub reads cost no tokens; the prompt gets at most ~1,500 characters.
+async function prefetchStandings() {
+  S._standings = '';
+  if (!S.peopleIndex || !S.peopleNotes) return;
+  const text = (S.messages || []).map(m => typeof m.content === 'string' ? m.content : (m.content?.[0]?.text || '')).join('\n').toLowerCase();
+  const names = headingsOf(S.peopleNotes).filter(n => S.peopleIndex.get(n.toLowerCase())
+    && new RegExp(`(^|[^a-zà-ÿ])${escRe(n.toLowerCase())}([^a-zà-ÿ]|$)`).test(text)).slice(0, 6);
+  const got = await Promise.all(names.map(async n => {
+    try {
+      const info = await getFileInfo(`${S.peopleIndex.get(n.toLowerCase())}.md`);
+      const m = info.exists && /^## Where things stand[ \t]*\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(info.content);
+      return m ? `## ${n}\n${m[1].trim()}` : '';
+    } catch(e) { return ''; }
+  }));
+  for (const g of got.filter(Boolean)) {
+    if (S._standings.length + g.length > 1500) break;
+    S._standings += (S._standings ? '\n\n' : '') + g;
+  }
+}
+
 async function afterEntrySaved() {
   if (S.pendingReflections && Object.keys(S.pendingReflections).length) {
     const items = S.pendingReflections;
@@ -2469,6 +2713,7 @@ async function afterEntrySaved() {
     }
   }
   await savePeopleSilently();
+  await savePeopleHistory();
   // A thread that points at a new insight waits for that insight to be saved
   if (S._pendingThreads && !S.pendingInsights && !S._queuedInsights) await saveThreads();
   updatePendingBadge();
@@ -2518,7 +2763,7 @@ function discardPatterns()    { S.pendingPatterns     = null; document.getElemen
 function discardGoalsSummary(){ S.pendingGoalsSummary = null; document.getElementById('goals-summary-bar').classList.remove('show'); document.getElementById('goals-summary-st').className = ''; updatePendingBadge(); advanceCascade(); }
 function discardInsights()    { S.pendingInsights     = null; S._pendingThreads = null; document.getElementById('insights-bar').classList.remove('show');      document.getElementById('insights-st').className      = ''; updatePendingBadge(); advanceCascade(); }
 function discardLessons()     { S.pendingLessons      = null; document.getElementById('lessons-bar').classList.remove('show');       document.getElementById('lessons-st').className       = ''; updatePendingBadge(); advanceCascade(); }
-function discardPeopleNotes() { S.pendingPeopleNotes  = null; document.getElementById('people-notes-bar').classList.remove('show');  document.getElementById('people-notes-st').className  = ''; updatePendingBadge(); advanceCascade(); }
+function discardPeopleNotes() { S.pendingPeopleNotes  = null; S.pendingStandings = null; document.getElementById('people-notes-bar').classList.remove('show');  document.getElementById('people-notes-st').className  = ''; updatePendingBadge(); advanceCascade(); }
 function discardEvolution()   { S.pendingEvolution    = null; document.getElementById('evo-bar').classList.remove('show');           document.getElementById('evo-st').className           = ''; updatePendingBadge(); advanceCascade(); }
 function discardReflections() { S.pendingReflections  = null; document.getElementById('reflections-bar').classList.remove('show');   document.getElementById('reflections-st').className   = ''; updatePendingBadge(); advanceCascade(); }
 
@@ -2532,7 +2777,7 @@ async function _saveAllPendingAndClear(nextDate = null) {
   if (S.pendingGoalsSummary) jobs.push({ field: 'pendingGoalsSummary', p: saveTrackedFile('goalsSummary',  S.pendingGoalsSummary, 'goals-summary: update notes/goals-summary.md') });
   if (S.pendingInsights)     jobs.push({ field: 'pendingInsights',     p: saveTrackedFile('chatInsights',  S.pendingInsights,     'insights: update notes/chat-insights.md') });
   if (S.pendingLessons)      jobs.push({ field: 'pendingLessons',      p: saveTrackedFile('lessons',       S.pendingLessons,      'lessons: update notes/lessons.md') });
-  if (S.pendingPeopleNotes)  jobs.push({ field: 'pendingPeopleNotes',  p: saveTrackedFile('peopleNotes',   S.pendingPeopleNotes,  'people-notes: update notes/people-notes.md') });
+  if (S.pendingPeopleNotes)  jobs.push({ field: 'pendingPeopleNotes',  p: saveTrackedFile('peopleNotes',   S.pendingPeopleNotes,  'people-notes: update notes/people-notes.md').then(saveStandingsSafely) });
   if (S.pendingEvolution)    jobs.push({ field: 'pendingEvolution',    p: saveTrackedFile('evolution',     S.pendingEvolution,    'evolution: update notes/evolution.md') });
   if (S.pendingReflections)  jobs.push({ field: 'pendingReflections',  p: saveReflectionItems(S.pendingReflections) });
 
@@ -2624,6 +2869,7 @@ async function savePeopleNotes() {
   try {
     await saveTrackedFile('peopleNotes', S.pendingPeopleNotes, 'people-notes: update notes/people-notes.md');
     S.peopleNotes = S.pendingPeopleNotes;
+    await saveStandingsSafely();
     setPeopleNotesSt('ok', 'saved');
     addSys('people notes updated → notes/people-notes.md');
     S.pendingPeopleNotes = null;
@@ -2912,7 +3158,7 @@ async function repairDashes(blocks) {
 }
 
 // ── Marker blocks in model output ─────────────────────────────────────────────
-const NOTE_MARKERS = ['ENTRY', 'REFLECTIONS', 'STATE', 'GOALS_SUMMARY', 'PATTERNS', 'CHAT_INSIGHTS', 'LESSONS', 'THREADS', 'PEOPLE', 'PEOPLE_NOTES', 'EVOLUTION', 'REVIEW'];
+const NOTE_MARKERS = ['ENTRY', 'REFLECTIONS', 'STATE', 'GOALS_SUMMARY', 'PATTERNS', 'CHAT_INSIGHTS', 'LESSONS', 'THREADS', 'PEOPLE', 'PEOPLE_NOTES', 'PEOPLE_HISTORY', 'EVOLUTION', 'REVIEW'];
 
 function extractBlocks(reply) {
   const blocks = {};
@@ -2937,12 +3183,17 @@ function queueNoteUpdates(b, queue) {
     if (queue) S[queuedKey] = value; else S[pendingKey] = value;
   };
   if (b.STATE)         showStateBar(mergeStatePatch(S.stateOfMiles, b.STATE));
-  if (b.PATTERNS)      put('_queuedPatterns',     'pendingPatterns',     mergePatternsPatch(S.patterns, b.PATTERNS));
-  if (b.GOALS_SUMMARY) put('_queuedGoalsSummary', 'pendingGoalsSummary', b.GOALS_SUMMARY);
-  if (b.CHAT_INSIGHTS) put('_queuedInsights',     'pendingInsights',     prependEntries(S.chatInsights, b.CHAT_INSIGHTS, 'Chat Insights', '\n\n---\n\n'));
-  if (b.LESSONS)       put('_queuedLessons',      'pendingLessons',      prependEntries(S.lessons, b.LESSONS, 'Lessons', '\n\n'));
-  if (b.PEOPLE_NOTES)  put('_queuedPeopleNotes',  'pendingPeopleNotes',  appendPeopleNotes(S.peopleNotes, b.PEOPLE_NOTES));
-  if (b.EVOLUTION)     put('_queuedEvolution',    'pendingEvolution',    prependEvolution(S.evolution, b.EVOLUTION));
+  const L = (txt, doc) => linkPeopleMentions(txt, doc);
+  if (b.PATTERNS)      put('_queuedPatterns',     'pendingPatterns',     mergePatternsPatch(S.patterns, L(b.PATTERNS, S.patterns)));
+  if (b.GOALS_SUMMARY) put('_queuedGoalsSummary', 'pendingGoalsSummary', L(b.GOALS_SUMMARY, ''));
+  if (b.CHAT_INSIGHTS) put('_queuedInsights',     'pendingInsights',     prependEntries(S.chatInsights, L(b.CHAT_INSIGHTS, S.chatInsights), 'Chat Insights', '\n\n---\n\n'));
+  if (b.LESSONS)       put('_queuedLessons',      'pendingLessons',      prependEntries(S.lessons, L(b.LESSONS, S.lessons), 'Lessons', '\n\n'));
+  if (b.PEOPLE_NOTES) {
+    const { patch, stands } = splitStandings(b.PEOPLE_NOTES);
+    S.pendingStandings = Object.keys(stands).length ? stands : null;
+    put('_queuedPeopleNotes', 'pendingPeopleNotes', appendPeopleNotes(S.peopleNotes, L(patch, S.peopleNotes)));
+  }
+  if (b.EVOLUTION)     put('_queuedEvolution',    'pendingEvolution',    prependEvolution(S.evolution, L(b.EVOLUTION, S.evolution)));
   if (b.THREADS)       S._pendingThreads = b.THREADS;
 }
 
@@ -2958,6 +3209,7 @@ async function runFinalize() {
   showDots();
   try {
     const msgs = buildCallMessages();
+    if (!S.brief) await prefetchStandings();
     const instructions = buildFinalizePrompt();
     const last = msgs[msgs.length - 1];
     if (last && last.role === 'user') last.content = `${typeof last.content === 'string' ? last.content : last.content[0].text}\n\n${instructions}`;
@@ -2973,9 +3225,10 @@ async function runFinalize() {
     }
     setStat('thinking', 'checking punctuation…');
     b = await repairDashes(b);
-    S.pendingReflections = parseReflectionItems(b.REFLECTIONS);
+    S.pendingReflections = Object.fromEntries(Object.entries(parseReflectionItems(b.REFLECTIONS)).map(([k, v]) => [k, linkReflectionNames(v)]));
     const people = readModelDaily(parseFrontmatter(b.ENTRY).data).people;
     S._pendingPeople = (people.length || b.PEOPLE) ? { names: people, patch: b.PEOPLE || '' } : null;
+    S._pendingHistory = parsePeopleHistory(b.PEOPLE_HISTORY);
     queueNoteUpdates(b, true);
     const line = displayText(reply) || 'Entry ready.';
     addMsg('assistant', line);
@@ -3096,8 +3349,9 @@ function resetSessionState() {
   S.threads = null; S._pendingThreads = null;
   S.pendingGoalsSummary = null; S._queuedGoalsSummary = null;
   S.deepFetched = false; S._queuedPatterns = null;
-  S.peopleProfile = null; S._pendingPeople = null;
+  S.peopleProfile = null; S.peopleIndex = null; S._pendingPeople = null;
   S.peopleNotes = null; S.pendingPeopleNotes = null; S._queuedPeopleNotes = null;
+  S.pendingStandings = null; S._pendingHistory = null; S._standings = '';
   S.evolution = null; S.pendingEvolution = null; S.evoTrigger = false; S._queuedEvolution = null;
   S.reflections = null; S.pendingReflections = null;
   S.reviewMode = false; S.pendingReview = null; S.existingReview = null; S.reviewLog = null;
@@ -3214,6 +3468,19 @@ function fetchChatInsights()  { return fetchManagedFile('chatInsights'); }
 function fetchLessons()       { return fetchManagedFile('lessons'); }
 function fetchThreads()       { return fetchManagedFile('threads'); }
 function fetchPeopleProfile() { return fetchManagedFile('peopleProfile'); }
+// File names in knowledge/people and knowledge/pets; a failed listing just means no links.
+async function fetchPeopleFiles() {
+  const out = [];
+  for (const key of ['peopleDir', 'petsDir']) {
+    try {
+      const dir = filePath(key);
+      const r = await fetch(githubContentsUrl(dir), { cache: 'no-store', headers: { 'Authorization': `Bearer ${CREDS.githubToken}`, 'Accept': 'application/vnd.github.v3+json' } });
+      if (!r.ok) continue;
+      for (const f of await r.json()) if (f.type === 'file') out.push({ dir, name: f.name });
+    } catch(e) { /* offline or missing folder */ }
+  }
+  return out;
+}
 function fetchPeopleNotes()   { return fetchManagedFile('peopleNotes'); }
 function fetchEvolution()     { return fetchManagedFile('evolution'); }
 function fetchReflections()   { return fetchManagedFile('reflections'); }
@@ -3355,7 +3622,7 @@ function buildGraymatterTrend(entries) {
 // ── Load session context — used at start + on draft restore ──────────────────
 async function loadSessionContext() {
   const lockFired = S.sessionDate !== todayManila();
-  const [existing, recentEntries, stateOfMiles, goals, patterns, chatInsights, lessons, threads, peopleProfile, peopleNotes, evolution, reviewLog, reflections] = await Promise.all([
+  const [existing, recentEntries, stateOfMiles, goals, patterns, chatInsights, lessons, threads, peopleProfile, peopleNotes, evolution, reviewLog, reflections, peopleFiles] = await Promise.all([
     fetchTodayEntry(),
     fetchRecentEntries(lockFired ? 4 : 3),
     fetchStateOfMiles(),
@@ -3369,6 +3636,7 @@ async function loadSessionContext() {
     fetchEvolution(),
     fetchReviewLog(),
     fetchReflections(),
+    fetchPeopleFiles(),
   ]);
   S.existingEntry = existing;
   S.recentEntries = recentEntries;
@@ -3379,6 +3647,7 @@ async function loadSessionContext() {
   S.lessons       = lessons;
   S.threads       = threads;
   S.peopleProfile = peopleProfile;
+  S.peopleIndex   = buildPeopleIndex(peopleProfile, peopleFiles);
   S.peopleNotes   = peopleNotes;
   S.evolution     = evolution;
   S.reviewLog     = reviewLog;

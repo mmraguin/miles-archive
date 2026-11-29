@@ -81,7 +81,7 @@ Redesign caches (all safe to clear): `ar_v2_records_2` (parsed entries keyed by 
 
 **Reflections:** one bullet per date per section in `notes/reflections.md`, `- [[journal/daily/YYYY/DATE|DATE]] · text #tag ^daily-DATE-kind-1`. `mergeReflections()` replaces the date's bullet (keeping its block ID) or inserts it in date order; it never adds a second bullet for a date. Saved right after the entry.
 
-**Markers:** finalize output uses `<<<NAME_START>>>` / `<<<NAME_END>>>` for ENTRY, REFLECTIONS, STATE, GOALS_SUMMARY, PATTERNS, CHAT_INSIGHTS, LESSONS, THREADS, PEOPLE, PEOPLE_NOTES, EVOLUTION (review mode adds REVIEW). `extractBlocks()` depends on these exact strings.
+**Markers:** finalize output uses `<<<NAME_START>>>` / `<<<NAME_END>>>` for ENTRY, REFLECTIONS, STATE, GOALS_SUMMARY, PATTERNS, CHAT_INSIGHTS, LESSONS, THREADS, PEOPLE, PEOPLE_HISTORY, PEOPLE_NOTES, EVOLUTION (review mode adds REVIEW). `extractBlocks()` depends on these exact strings.
 
 **Note updates are patches, merged in code:** the model sends only what changed — state sections to replace, pattern bullets to append, new insight/lesson entries, changed threads, new/corrected people, new people-note paragraphs, a new evolution entry. `mergeStatePatch`, `mergePatternsPatch`, `prependEntries`, `mergeThreadsPatch`, `mergePeopleProfile`, `appendPeopleNotes`, `prependEvolution` apply them to the file as loaded. Never ask the model to reproduce a whole notes file: it only sees relevant sections, and a full rewrite drops the rest (this emptied people-profile.md on 2026-11-23).
 
@@ -131,7 +131,9 @@ Non-obvious notes:
 
 Each bar queued via `S._queued*`. Patterns come from the finalize call (no separate post-entry review call).
 
-**Silent saves:** after the entry saves, `afterEntrySaved()` writes reflections (refetch + merge; on failure the reflections bar appears for retry), the people profile (counts from the entry's `people` list plus any PEOPLE patch), and threads (unless they wait on an insights save). The review save writes the people profile the same way. Dismissing the entry drops its reflections and people counts.
+**People and pets:** `knowledge/people/` and `knowledge/pets/` hold one note per recurring person or pet: `## Who they are to me`, `## Where things stand`, optional `## Open`, `## See also`, then the app-maintained `## History`. `buildPeopleIndex()` maps names to notes from the folder listings and the profile (an explicit `note:` field, else exact file name, else a unique first-words match like Chichi → Chichi De Luna). `personLink()` writes the daily `people:` property and reflection links; `readDaily()` keeps the links it read (`peopleRaw`) so continuations never rewrite them. Note patches get `linkPeopleMentions()` (first plain mention per file; headings, code, and existing links untouched). `people-profile.md` and `people-notes.md` stay as the recent index; the person note is the full record. A PEOPLE_NOTES section may carry a `stand:` line, which replaces that person's "Where things stand" when the people-notes bar saves; the finalize prompt gets the current version only for people-notes people named in the session (GitHub reads, capped at ~1,500 chars).
+
+**Silent saves:** after the entry saves, `afterEntrySaved()` writes reflections (refetch + merge; on failure the reflections bar appears for retry), the people profile (counts from the entry's `people` list plus any PEOPLE patch), then one History line per tagged person or pet (`savePeopleHistory`: refetch + `mergePersonHistory`, one line per date, newest first, inside the `reviewed-person-history` markers; a name with neither a note nor a profile entry is skipped, a profile name without a note gets a stub), and threads (unless they wait on an insights save). The review save writes the people profile the same way. Dismissing the entry drops its reflections and people counts.
 
 ---
 

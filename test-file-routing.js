@@ -55,6 +55,58 @@ const occurrences = (text, needle) => text.split(needle).length - 1;
     '2026-06-12',
   );
 
+  // People and pets: names resolve to their notes, and existing links round-trip
+  evaluate(`S.peopleProfile = '---\\nlast_updated: x\\n---\\npeople:\\n  - name: Mom\\n    note: knowledge/people/Momma Bear\\n\\n  - name: Chichi\\n\\n  - name: Kaia\\n    type: pet\\n'`);
+  evaluate(`S.peopleIndex = buildPeopleIndex(S.peopleProfile, [
+    { dir: 'knowledge/people', name: 'Momma Bear.md' }, { dir: 'knowledge/people', name: 'Chichi De Luna.md' },
+    { dir: 'knowledge/pets', name: 'Kaia.md' }])`);
+  assert.equal(evaluate(`personLink('Mom')`), '[[knowledge/people/Momma Bear|Mom]]');
+  assert.equal(evaluate(`personLink('Chichi')`), '[[knowledge/people/Chichi De Luna|Chichi]]');
+  assert.equal(evaluate(`personLink('Kaia')`), '[[knowledge/pets/Kaia]]');
+  assert.equal(evaluate(`personLink('Unknown')`), '[[Unknown]]');
+  assert.equal(evaluate(`stripWikilink('[[knowledge/people/Momma Bear|Mom]]')`), 'Mom');
+  assert.equal(evaluate(`stripWikilink('[[knowledge/people/Hannah]]')`), 'Hannah');
+  assert.equal(
+    evaluate(`linkPeopleMentions('## Mom\\nMom and Kaia went out. Mom came back.', '')`),
+    '## Mom\n[[knowledge/people/Momma Bear|Mom]] and [[knowledge/pets/Kaia]] went out. Mom came back.',
+  );
+  assert.equal(evaluate(`linkPeopleMentions('Kaia slept.', '[[knowledge/pets/Kaia]] earlier')`), 'Kaia slept.');
+  assert.equal(
+    evaluate(`linkReflectionNames('Walk with [[Kaia]] and [[Mom]]')`),
+    'Walk with [[knowledge/pets/Kaia]] and [[knowledge/people/Momma Bear|Mom]]',
+  );
+  const fmPeople = evaluate(`formatDailyFrontmatter({ scores: {}, bools: {}, health: {}, flags: [], people: ['Lulay', 'Mom', 'Kaia'],
+    peopleRaw: readDaily('---\\ntype: daily\\ndate: 2026-05-07\\npeople: ["[[knowledge/people/Lulay]]","[[knowledge/people/Momma Bear|Mom]]"]\\n---\\n').peopleRaw }, { date: '2026-05-07' })`);
+  assert.ok(fmPeople.includes('"[[knowledge/people/Lulay]]"') && fmPeople.includes('"[[knowledge/people/Momma Bear|Mom]]"') && fmPeople.includes('"[[knowledge/pets/Kaia]]"'));
+
+  // Person notes: History is a newest-first log, one line per date; standings replace whole
+  const personDoc = [
+    '---', 'type: person', 'last_updated: 2026-01-01', '---', '', '## Who she is to me', 'Friend.', '',
+    '## Where things stand', 'Old standing.', '', '## Open', '- x', '', '## History', '',
+    '<!-- reviewed-person-history:start -->',
+    '- [[journal/daily/2026/2026-04-14|2026-04-14]] · Later.',
+    '- [[journal/daily/2026/2026-04-09|2026-04-09]] · Earlier.',
+    '<!-- reviewed-person-history:end -->', '',
+  ].join('\n');
+  context.personDoc = personDoc;
+  const withLine = evaluate(`mergePersonHistory(personDoc, '2026-04-10', 'Middle.')`);
+  assert.ok(withLine.indexOf('Later.') < withLine.indexOf('Middle.') && withLine.indexOf('Middle.') < withLine.indexOf('Earlier.'));
+  context.withLine = withLine;
+  const replaced = evaluate(`mergePersonHistory(withLine, '2026-04-10', 'Middle, merged.')`);
+  assert.equal(occurrences(replaced, '2026-04-10|2026-04-10'), 1);
+  assert.ok(replaced.includes('Middle, merged.') && !replaced.includes('· Middle.'));
+  const stood = evaluate(`replaceStanding(personDoc, 'New standing.')`);
+  assert.ok(stood.includes('## Where things stand\nNew standing.\n\n## Open') && !stood.includes('Old standing.'));
+  assert.deepEqual(
+    JSON.parse(evaluate(`JSON.stringify(splitStandings('## Hannah\\n[[2026-04-14]]: She left.\\nstand: Intact.\\n').stands)`)),
+    { Hannah: 'Intact.' },
+  );
+  assert.deepEqual(
+    JSON.parse(evaluate(`JSON.stringify(parsePeopleHistory('Mom: Drove out.\\n[Name]: [one sentence]\\nTita My: Tacos.'))`)),
+    [{ name: 'Mom', text: 'Drove out.' }, { name: 'Tita My', text: 'Tacos.' }],
+  );
+  assert.ok(evaluate(`personNoteStub({ type: 'pet' }, '2026-11-30', 'Slept.')`).includes('type: pet'));
+
   assert.throws(
     () => evaluate(`originalFileVersion('notes/patterns.md')`),
     /github_untracked/,
