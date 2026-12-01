@@ -378,9 +378,11 @@ html, body {
 /* ── Composer (fixed above the safe area) ── */
 #input-wrap {
   flex-shrink: 0;
-  padding: 8px 12px max(6px, calc(env(safe-area-inset-bottom) - 12px));
+  padding: 8px 12px max(6px, calc(env(safe-area-inset-bottom) - 24px));
   background: var(--bg);
 }
+/* Keyboard up: no home indicator below, so sit the composer right on the keyboard */
+#app.kb #input-wrap { padding-bottom: 6px; }
 #composer { display: flex; align-items: flex-end; gap: 8px; }
 
 #plus-btn {
@@ -566,7 +568,7 @@ html, body {
 
 /* Touch devices: pin the app to the screen instead of trusting 100dvh, which comes up short in iOS standalone mode */
 @media (hover: none) and (pointer: coarse) {
-  #app { position: fixed; inset: 0; height: auto; margin: 0 auto; }
+  #app, .page, #dash-app { position: fixed; inset: 0; height: auto; margin: 0 auto; }
 }
 
 /* ── Dashboard ── */

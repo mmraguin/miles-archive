@@ -3881,11 +3881,20 @@ if (document.getElementById('app')) {
     // While a field is focused the keyboard is up: size #app to the visual viewport so
     // the composer sits above the keyboard. Otherwise clear the overrides and let CSS
     // fill the screen, so stale values can't leave the top cut off or a blank strip.
+    // Full-screen height, recorded while nothing is focused. Compare the visual viewport
+    // against this, not window.innerHeight: in the home-screen web app innerHeight
+    // shrinks with the keyboard, so the gap reads ~0 and the composer ends up hidden.
+    let fullH = Math.max(window.innerHeight, window.visualViewport.height);
+    window.addEventListener('orientationchange', () => { fullH = 0; });
+
     function onViewportChange() {
       const vv  = window.visualViewport;
       const app = document.getElementById('app');
-      // Only treat it as a keyboard when the visual viewport is clearly shorter than the layout viewport
-      const kbUp = (window.innerHeight - vv.height) > 120;
+      if (!typing()) fullH = Math.max(window.innerHeight, vv.height);
+      else if (!fullH) fullH = Math.max(window.innerHeight, vv.height, screen.height * 0.6);
+      // Only treat it as a keyboard when the visual viewport is clearly shorter than the full screen
+      const kbUp = (fullH - vv.height) > 120;
+      app.classList.toggle('kb', isIOS && typing() && kbUp);
       if (isIOS && typing() && kbUp) {
         app.style.height   = vv.height + 'px';
         app.style.position = 'fixed';
